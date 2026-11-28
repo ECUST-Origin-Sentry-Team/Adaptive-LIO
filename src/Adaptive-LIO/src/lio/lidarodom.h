@@ -35,6 +35,8 @@ namespace zjloc
      struct lioOptions_m
      {
           std::string lidar_covariance_mode="fixed";
+          double fixed_position_variance=0.01; // m^2, fixed-mode LiDAR translation observation variance
+          double fixed_rotation_variance=0.001; // rad^2, fixed-mode LiDAR rotation observation variance
           GeometryOptions geometry;
           double match_max_translation=2.0; // metres, hard same-time innovation limit
           double match_max_rotation=1.0; // radians, hard same-time innovation limit

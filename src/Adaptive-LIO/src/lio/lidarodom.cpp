@@ -126,6 +126,8 @@ namespace zjloc
                 OPTION_CLAUSE(odometry_node, options_, aux_lidar_time_offset, double);
                 OPTION_CLAUSE(odometry_node, options_, aux_lidar_sync_margin, double);
                 OPTION_CLAUSE(odometry_node, options_, lidar_covariance_mode, std::string);
+                OPTION_CLAUSE(odometry_node, options_, fixed_position_variance, double);
+                OPTION_CLAUSE(odometry_node, options_, fixed_rotation_variance, double);
                 OPTION_CLAUSE(odometry_node, options_, match_max_translation, double);
                 OPTION_CLAUSE(odometry_node, options_, match_max_rotation, double);
                 OPTION_CLAUSE(odometry_node, options_, max_consecutive_rejections, int);
@@ -140,6 +142,8 @@ namespace zjloc
                     if(geometry["correlation_inflation"]) options_.geometry.correlation_inflation=geometry["correlation_inflation"].as<double>();
                 }
                 if ((options_.lidar_covariance_mode!="fixed" && options_.lidar_covariance_mode!="adaptive") ||
+                    !std::isfinite(options_.fixed_position_variance) || options_.fixed_position_variance<=0 ||
+                    !std::isfinite(options_.fixed_rotation_variance) || options_.fixed_rotation_variance<=0 ||
                     !options_.geometry.Valid() || !std::isfinite(options_.match_max_translation) || options_.match_max_translation<=0 ||
                     !std::isfinite(options_.match_max_rotation) || options_.match_max_rotation<=0 || options_.match_max_rotation>=M_PI ||
                     options_.max_consecutive_rejections<0 || !std::isfinite(options_.max_uncorrected_seconds) || options_.max_uncorrected_seconds<0 ||
@@ -502,7 +506,9 @@ namespace zjloc
           bool accepted=false;
           double innovation_score=0;
           const char* reason=seed?"seed_insufficient_support":"solver_unusable";
-          Mat6d observation_covariance=Mat6d::Identity()*.01;
+          Mat6d observation_covariance=Mat6d::Zero();
+          observation_covariance.topLeftCorner<3,3>()=Mat3d::Identity()*options_.fixed_position_variance;
+          observation_covariance.bottomRightCorner<3,3>()=Mat3d::Identity()*options_.fixed_rotation_variance;
           SE3 candidate=prior.nav.GetSE3();
           if(seed) {
                accepted=ESKFD::ValidSnapshot(prior) && p_frame->point_surf.size()>=static_cast<size_t>(options_.min_num_residuals);
