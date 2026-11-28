@@ -10,6 +10,9 @@
 #include <memory>
 #include <deque>
 #include <algorithm>
+#include <limits>
+#include <optional>
+#include <stdexcept>
 
 // ros2 lib
 #include "rclcpp/rclcpp.hpp"
@@ -38,6 +41,7 @@
 #include "common/utility.h"
 #include "preprocess/cloud_convert/cloud_convert2.h"
 #include "lio/lidarodom.h"
+#include "apps/estimator_startup.h"
 #include "apps/imu_odom_output.h"
 
 #include "scantext_module/Mapping.hpp"
@@ -46,11 +50,14 @@
 
 DEFINE_string(config_file, "", "Path to adaptive_lio config YAML.");
 DEFINE_string(trajectory_file, "", "Optional committed LiDAR posterior TUM trajectory.");
+DEFINE_double(startup_elapsed_seconds, 0.0, "Startup time already spent before this launch attempt.");
 
 #define DEBUG_FILE_DIR(name) (std::string(std::string(ROOT_DIR) + "Log/" + name))
 
 int main(int argc, char **argv)
 {
+    using Startup = zjloc::EstimatorStartup;
+    const auto process_started = Startup::Clock::now();
     // 处理命令行参数，将gflags参数与ROS2参数分离
     // Debug: print initial argv for diagnosing flag parsing issues
     std::cout << "[adaptive_lio] argv before init:";
@@ -179,6 +186,24 @@ int main(int argc, char **argv)
     }
 
     auto yaml_cfg = YAML::LoadFile(config_file);
+    const auto common = yaml_cfg["common"];
+    const auto timeout_option = common["startup_timeout_seconds"];
+    const auto stability_option = common["imu_startup_stable_seconds"];
+    const double startup_timeout = timeout_option ? timeout_option.as<double>() : 10.0;
+    const double startup_stable = stability_option ? stability_option.as<double>() : 0.25;
+    if (!std::isfinite(startup_timeout) || startup_timeout <= 0.0 ||
+        !std::isfinite(startup_stable) || startup_stable < 0.0 || startup_stable >= startup_timeout ||
+        !std::isfinite(FLAGS_startup_elapsed_seconds) || FLAGS_startup_elapsed_seconds < 0.0)
+    {
+        throw std::invalid_argument("Invalid startup timeout or IMU stability window");
+    }
+    const double startup_remaining = startup_timeout - FLAGS_startup_elapsed_seconds;
+    if (startup_remaining <= 0.0)
+    {
+        LOG(ERROR) << "Startup deadline elapsed before this attempt";
+        return 1;
+    }
+    Startup startup(process_started + std::chrono::duration<double>(startup_remaining));
 
     auto pub_scan = node->create_publisher<sensor_msgs::msg::PointCloud2>(
         "/livox/scan", rclcpp::SensorDataQoS().keep_last(1));
@@ -311,67 +336,19 @@ int main(int argc, char **argv)
         }
     }
 
-    struct FaultSupervisor
-    {
-        FaultSupervisor(ImuOdomOutput *output, zjloc::lidarodom_m *lio_ptr)
-            : output_(output), lio_(lio_ptr) {}
-        void AttachExecutors(rclcpp::Executor *main_exec, rclcpp::Executor *imu_exec)
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            main_exec_ = main_exec;
-            imu_exec_ = imu_exec;
-            if (faulted_.load())
-            {
-                CancelLocked();
-            }
-        }
-        void DetachExecutors()
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            main_exec_ = nullptr;
-            imu_exec_ = nullptr;
-        }
-        void Trigger(const char *source)
-        {
-            if (faulted_.exchange(true))
-            {
-                return;
-            }
-            LOG(ERROR) << "FaultSupervisor triggered by " << source << "; exiting node for clean restart";
-            if (output_)
-            {
-                output_->Fail();
-            }
-            if (lio_)
-            {
-                lio_->RequestStop();
-            }
-            std::lock_guard<std::mutex> lock(mutex_);
-            CancelLocked();
-        }
-        bool Faulted() const { return faulted_.load(); }
-
-    private:
-        void CancelLocked()
-        {
-            if (imu_exec_)
-            {
-                imu_exec_->cancel();
-            }
-            if (main_exec_)
-            {
-                main_exec_->cancel();
-            }
-        }
-        ImuOdomOutput *output_ = nullptr;
-        zjloc::lidarodom_m *lio_ = nullptr;
-        std::atomic<bool> faulted_{false};
-        std::mutex mutex_;
-        rclcpp::Executor *main_exec_ = nullptr;
-        rclcpp::Executor *imu_exec_ = nullptr;
+    const auto stop_estimators = [&] {
+        imu_odom_output->Fail();
+        lio->RequestStop();
     };
-
-    FaultSupervisor fault_supervisor(imu_odom_output.get(), lio.get());
+    const auto trigger_fault = [&](const char *source) {
+        if (!startup.Fail(Startup::Clock::now())) return;
+        const auto phase = startup.GetPhase();
+        LOG(ERROR) << "Adaptive-LIO fault from " << source << ", "
+                   << (phase == Startup::Phase::RuntimeFault ? "odometry origin already in use" :
+                       phase == Startup::Phase::TimedOut ? "startup deadline elapsed" :
+                       "before first odometry output");
+        stop_estimators();
+    };
 
     std::ofstream posterior_trajectory;
     if(!FLAGS_trajectory_file.empty()){
@@ -379,12 +356,11 @@ int main(int argc, char **argv)
         if(!posterior_trajectory)throw std::runtime_error("cannot open trajectory_file");
         posterior_trajectory<<std::setprecision(17);
     }
-    lio->SetFaultCallback([&] { fault_supervisor.Trigger("lio"); });
-    imu_odom_output->SetFaultCallback([&] { fault_supervisor.Trigger("imu_odom_output"); });
-    imu_odom_output->Start();
-    scan_publish_worker=std::thread(scan_publish_run);
+    lio->SetFaultCallback([&] { trigger_fault("lio"); });
+    imu_odom_output->SetFaultCallback([&] { trigger_fault("imu_odom_output"); });
+    imu_odom_output->SetFirstPublishGuard([&] { return startup.BeginOutput(Startup::Clock::now()); });
     lio->SetStateCallback([&](const zjloc::LioStateUpdate& state) {
-        imu_odom_output->OnState(state);
+        if (state.has_lidar_correction) imu_odom_output->OnState(state);
         const auto projected=zjloc::ProjectOdometry(state.state,Vec3d::Zero(),Vec3d::Zero());
         const auto& p=projected.pose.translation();const auto q=projected.pose.unit_quaternion();
         nav_msgs::msg::Odometry odom;
@@ -418,11 +394,7 @@ int main(int argc, char **argv)
     bool stop_scantext_thread = false;
     std::thread scantext_worker;
 
-    // Consumer thread function
-    if (scantext_enabled)
-    {
-        scantext_worker = std::thread([&]()
-                                      {
+    auto scantext_run = [&]() {
     while (true) {
         ScantextTask task;
         {
@@ -450,8 +422,8 @@ int main(int argc, char **argv)
             //     scantext_relo->addKeyFrame(new_kf);
             // }
         }
-    } });
     }
+    };
 
     Eigen::Isometry3d last_sc_pose = Eigen::Isometry3d::Identity();
     double last_sc_time = 0.0;
@@ -614,6 +586,26 @@ int main(int argc, char **argv)
         if(iq["recovery_samples"])imu_quality_options.recovery_samples=iq["recovery_samples"].as<int>();
     }
     zjloc::ImuQualityGate imu_quality_gate(imu_quality_options);
+    zjloc::StartupImuWindow startup_imu(startup_stable, imu_quality_options.max_gap_seconds);
+    std::atomic<double> first_forwarded_imu_stamp{std::numeric_limits<double>::infinity()};
+    const auto timestamp_recovery_wait = std::chrono::ceil<Startup::Clock::duration>(
+        std::chrono::duration<double>(std::min(0.05, imu_quality_options.max_gap_seconds)));
+    // All access to the outlier deadline is serialized by the IMU callback group.
+    std::optional<Startup::Clock::time_point> timestamp_recovery_deadline;
+    rclcpp::TimerBase::SharedPtr timestamp_recovery_timer;
+    const auto clear_timestamp_recovery = [&] {
+        timestamp_recovery_deadline.reset();
+        timestamp_recovery_timer->cancel();
+    };
+    const auto expire_timestamp_recovery = [&] {
+        clear_timestamp_recovery();
+        LOG(ERROR) << "IMU time outlier was not followed by a continuous sample before the deadline";
+        lio->Fail();
+    };
+    const auto lidar_input_ready = [&](const auto &header) {
+        const double stamp = header.stamp.sec + header.stamp.nanosec * 1e-9;
+        return !startup.Failed() && stamp >= first_forwarded_imu_stamp.load();
+    };
     if(imu_quality_options.gyro_limit.isZero() || imu_quality_options.accel_limit.isZero())
         LOG(WARNING)<<"IMU saturation limits unspecified for at least one sensor; configure actual SI ranges";
 
@@ -628,6 +620,7 @@ int main(int argc, char **argv)
 
     auto livox_pcl_cbk = [&](const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
     {
+        if (!lidar_input_ready(msg->header)) return;
         const auto ingress_time = std::chrono::steady_clock::now();
         std::vector<std::vector<point3D>> cloud_vec;
         std::vector<double> t_out;
@@ -659,6 +652,7 @@ int main(int argc, char **argv)
 
     auto aux_livox_pcl_cbk = [&](const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
     {
+        if (!lidar_input_ready(msg->header)) return;
         std::vector<std::vector<point3D>> cloud_vec;
         std::vector<double> t_out;
 
@@ -686,6 +680,7 @@ int main(int argc, char **argv)
 
     auto standard_pcl_cbk = [&](const sensor_msgs::msg::PointCloud2::SharedPtr msg)
     {
+        if (!lidar_input_ready(msg->header)) return;
         const auto ingress_time = std::chrono::steady_clock::now();
         std::vector<std::vector<point3D>> cloud_vec;
         std::vector<double> t_out;
@@ -713,6 +708,13 @@ int main(int argc, char **argv)
 
     auto imuHandler = [&](const sensor_msgs::msg::Imu::SharedPtr msg)
     {
+        if (startup.Failed()) return;
+        const auto received = Startup::Clock::now();
+        if (timestamp_recovery_deadline && received >= *timestamp_recovery_deadline)
+        {
+            expire_timestamp_recovery();
+            return;
+        }
         const double stamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
         if (imu_odom_output)
         {
@@ -724,35 +726,70 @@ int main(int argc, char **argv)
             Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
             Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z) * gnorm);
         // Once, after SI conversion: share processed values AND immutable quality with both chains.
-        const auto decision = imu_quality_gate.Process(*imu);
+        const bool probe_time_outlier =
+            startup.GetPhase() == Startup::Phase::Running && !timestamp_recovery_deadline;
+        const auto decision = imu_quality_gate.Process(*imu, probe_time_outlier);
+        const bool waiting_for_imu = !std::isfinite(first_forwarded_imu_stamp.load());
         if (imu_trace.is_open())
         {
             imu_trace << std::setprecision(17) << imu->timestamp_ << ' '
                       << int(decision) << ' ' << imu->quality_.reasons << ' '
-                      << std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() << '\n';
+                      << std::chrono::duration<double>(received.time_since_epoch()).count() << '\n';
         }
         if (decision == zjloc::ImuQualityGate::Decision::Fault)
         {
+            if (timestamp_recovery_deadline) clear_timestamp_recovery();
+            if (waiting_for_imu)
+            {
+                LOG_EVERY_N(WARNING, 50) << "Restarting startup IMU stability window. reason=" << imu->quality_.reasons;
+                imu_quality_gate = zjloc::ImuQualityGate(imu_quality_options);
+                startup_imu.Reset();
+                return;
+            }
+            LOG_FIRST_N(ERROR, 1) << "IMU quality/time fault; stopped both chains. reason=" << imu->quality_.reasons;
             lio->Fail();
-            LOG_FIRST_N(ERROR, 1) << "IMU quality/time fault; stopped both chains, restart node. reason=" << imu->quality_.reasons;
             return;
         }
         if (decision == zjloc::ImuQualityGate::Decision::Drop)
         {
+            if (probe_time_outlier && (imu->quality_.reasons & zjloc::ImuQuality::TimeFault))
+            {
+                timestamp_recovery_deadline = received + timestamp_recovery_wait;
+                timestamp_recovery_timer->reset();
+                LOG_EVERY_N(WARNING, 50) << "Discarded IMU time outlier; checking continuity of the next sample";
+                return;
+            }
+            if (waiting_for_imu) startup_imu.Reset();
             LOG_EVERY_N(WARNING, 200) << "drop invalid/stale IMU reason=" << imu->quality_.reasons;
             return;
         }
+        if (timestamp_recovery_deadline)
+        {
+            clear_timestamp_recovery();
+            LOG_EVERY_N(WARNING, 50) << "IMU timestamp continuity recovered on the existing odometry origin";
+        }
         if (imu->quality_.degraded)
         {
+            if (waiting_for_imu)
+            {
+                startup_imu.Reset();
+                return;
+            }
             LOG_EVERY_N(WARNING, 20) << "IMU degraded held_mask=" << int(imu->quality_.held_mask)
                                      << " saturation_mask=" << int(imu->quality_.saturation_mask)
                                      << " accumulated_s=" << imu->quality_.degraded_total_seconds;
         }
+        if (waiting_for_imu && !startup_imu.Observe(stamp, received)) return;
         if (imu_odom_output)
         {
             imu_odom_output->OnImu(imu);
         }
         lio->pushData(imu);
+        if (waiting_for_imu)
+        {
+            first_forwarded_imu_stamp.store(stamp);
+            LOG(INFO) << "Startup IMU stream stable; waiting for static initialization and LiDAR correction";
+        }
     };
 
 
@@ -773,6 +810,13 @@ int main(int argc, char **argv)
 
     // Do not let point-cloud processing monopolize the IMU callback executor.
     auto imu_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive,false);
+    timestamp_recovery_timer = node->create_wall_timer(timestamp_recovery_wait, [&] {
+        if (timestamp_recovery_deadline && Startup::Clock::now() >= *timestamp_recovery_deadline)
+        {
+            expire_timestamp_recovery();
+        }
+    }, imu_callback_group);
+    timestamp_recovery_timer->cancel();
     rclcpp::SubscriptionOptions imu_sub_options;
     imu_sub_options.callback_group = imu_callback_group;
     size_t imu_qos_depth = 2000;
@@ -793,7 +837,7 @@ int main(int argc, char **argv)
     {
         throw std::runtime_error("common.imu_qos_depth must be >= 1");
     }
-    rclcpp::QoS imu_qos(rclcpp::KeepLast(imu_qos_depth));
+    rclcpp::QoS imu_qos{rclcpp::KeepLast{imu_qos_depth}};
     if (imu_qos_reliability == "best_effort")
     {
         imu_qos.best_effort();
@@ -809,29 +853,42 @@ int main(int argc, char **argv)
     auto sub_imu_ori = node->create_subscription<sensor_msgs::msg::Imu>(
         imu_topic, imu_qos, imuHandler, imu_sub_options);
 
-    std::thread measurement_process([&] {
-        try { lio->run(); }
-        catch(const std::exception& e) { LOG(ERROR)<<"LIO worker failed: "<<e.what(); lio->Fail(); }
-    });
-
     const size_t executor_threads = std::max<size_t>(2, std::min<size_t>(4, std::thread::hardware_concurrency()));
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), executor_threads);
     executor.add_node(node);
     rclcpp::executors::SingleThreadedExecutor imu_executor;
     imu_executor.add_callback_group(imu_callback_group,node->get_node_base_interface());
-    fault_supervisor.AttachExecutors(&executor, &imu_executor);
-    std::thread imu_spin([&]{
-        try {
-            if(!fault_supervisor.Faulted())imu_executor.spin();
+    // Cancel the main executor only from a callback it is already spinning.
+    // Keep the context alive until the output worker has reported a fault.
+    const auto startup_timer = node->create_wall_timer(std::chrono::milliseconds(20), [&] {
+        if (startup.Expire(Startup::Clock::now()))
+        {
+            LOG(ERROR) << "Adaptive-LIO startup timed out waiting for "
+                       << (std::isfinite(first_forwarded_imu_stamp.load()) ?
+                           "static IMU initialization and the first fresh LiDAR-corrected odometry" :
+                           "a stable IMU stream");
+            stop_estimators();
         }
-        catch(const std::exception& e){LOG(ERROR)<<"IMU executor failed: "<<e.what();fault_supervisor.Trigger("imu_executor");}
+        if (startup.Failed()) executor.cancel();
     });
-    if(!fault_supervisor.Faulted())executor.spin();
-    fault_supervisor.DetachExecutors();
-    imu_executor.cancel();
-    if(imu_spin.joinable())imu_spin.join();
 
-    // Stop producers and join them before stopping cloud consumers/publishers.
+    imu_odom_output->Start();
+    scan_publish_worker = std::thread(scan_publish_run);
+    if (scantext_enabled) scantext_worker = std::thread(scantext_run);
+    std::thread measurement_process([&] {
+        try { lio->run(); }
+        catch(const std::exception& e) { LOG(ERROR)<<"LIO worker failed: "<<e.what(); lio->Fail(); }
+    });
+    std::thread imu_spin([&]{
+        try { imu_executor.spin(); }
+        catch(const std::exception& e){LOG(ERROR)<<"IMU executor failed: "<<e.what();trigger_fault("imu_executor");}
+    });
+    executor.spin();
+    startup_timer->cancel();
+
+    // Stop the estimators before draining publication workers. The IMU
+    // executor wakes on context shutdown even if it started spinning late.
+    if (startup.Failed()) stop_estimators();
     lio->RequestStop();
     if (measurement_process.joinable()) measurement_process.join();
     imu_odom_output->Stop();
@@ -857,6 +914,7 @@ int main(int argc, char **argv)
     {
         rclcpp::shutdown();
     }
+    imu_spin.join();
 
     zjloc::common::Timer::PrintAll();
     zjloc::common::Timer::DumpIntoFile(DEBUG_FILE_DIR("log_time.txt"));
@@ -876,11 +934,13 @@ int main(int argc, char **argv)
     lio->SetStateCallback({});
     lio->SetFaultCallback({});
     imu_odom_output->SetFaultCallback({});
+    imu_odom_output->SetFirstPublishGuard({});
     imu_odom_output.reset();
     tf_broadcaster.reset();
     scantext_mapping.reset();
     lio.reset();
     convert.reset();
     LOG(INFO)<<"All estimator and ROS owners released";
-    return fault_supervisor.Faulted() ? 1 : 0;
+    if (startup.GetPhase() == Startup::Phase::StartupFault) return Startup::kRetryStartupExitCode;
+    return startup.Failed() ? 1 : 0;
 }

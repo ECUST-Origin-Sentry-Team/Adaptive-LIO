@@ -13,6 +13,7 @@ struct LioStateUpdate {
     uint64_t sequence = 0;
     double last_accepted_lidar_stamp = 0;
     Vec3d gyro_measurement_variance = Vec3d::Constant(1e-5);
+    bool has_lidar_correction = false;
 };
 
 // One integration convention for both filters: use the right-end sample.

@@ -17,6 +17,15 @@ int main(){try {
     s=sample(1.99);require(timing.Process(s)==Decision::Drop,"minor reorder");
     s=sample(.5);require(timing.Process(s)==Decision::Fault,"clock reset");
     ImuQualityGate gap(options);s=sample(1);gap.Process(s);s=sample(1.051);require(gap.Process(s)==Decision::Fault,"gap");
+    ImuQualityGate outlier(options);s=sample(1);outlier.Process(s);
+    s=sample(2);require(outlier.Process(s,true)==Decision::Drop && s.quality_.reasons==ImuQuality::TimeFault &&
+        !outlier.Faulted(),"isolated bad timestamp was not deferred");
+    s=sample(1.01);require(outlier.Process(s)==Decision::Forward,"isolated outlier moved the accepted watermark");
+    s=sample(2);require(outlier.Process(s,true)==Decision::Drop,"second isolated outlier was not deferred");
+    s=sample(2.005);require(outlier.Process(s)==Decision::Fault && outlier.Faulted(),"persistent clock jump was accepted");
+    ImuQualityGate rollback(options);s=sample(10);rollback.Process(s);
+    s=sample(1);require(rollback.Process(s,true)==Decision::Drop && !rollback.Faulted(),"isolated rollback was not deferred");
+    s=sample(10.01);require(rollback.Process(s)==Decision::Forward,"isolated rollback moved the accepted watermark");
     ImuQualityGate bad_stamp(options);s=sample(NAN);require(bad_stamp.Process(s)==Decision::Fault,"NaN time");
     s=sample(1);require(bad_stamp.Process(s)==Decision::Fault,"NaN time fault not latched");
     options.hold_seconds=.025;options.recovery_samples=2;

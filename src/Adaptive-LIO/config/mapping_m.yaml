@@ -20,8 +20,10 @@ common:
   fusion_base_link_frame: base_link
   fusion_max_path_poses: 300       # 限制 odometry_path 长度，避免路径消息无限增大拖慢发布链路
   fusion_prediction_limit_s: 0.5   # 超过该时长无新 LiDAR 修正时标记为 DEGRADED
-  fusion_tf_stale_limit_s: 1.0     # 超过该时长停止发布动态 odom->aft_mapped TF，防止导航使用发散位姿
-  fusion_fault_stale_limit_s: 3.0  # 超过该时长无新 LiDAR 修正时触发 FAULT 并退出重启（<=0 禁用）
+  fusion_tf_stale_limit_s: 0.0     # 验证后可启用同一超时停止 /odom 和动态 TF（0 禁用）
+  fusion_fault_stale_limit_s: 0.0  # 验证后可启用 LiDAR 修正或 IMU 输入超时故障（0 禁用）
+  startup_timeout_seconds: 10.0   # 从节点启动到首个有效 /odom 和 TF，含一次启动重试
+  imu_startup_stable_seconds: 0.25 # IMU 消息时间和接收时间均需覆盖此窗口
   imu_qos_reliability: reliable    # reliable 或 best_effort，需与 IMU 发布端 QoS 匹配
   imu_qos_depth: 2000              # 有界队列深度（200Hz 约 10s 缓冲），避免 KeepAll 内存无上限
 
@@ -48,12 +50,12 @@ aux_lidar:
 odometry:
   lidar_covariance_mode: fixed # adaptive is uncalibrated; requires independent replay acceptance
   fixed_position_variance: 0.01 # m^2 (sigma=0.1m), fixed-mode LiDAR translation variance
-  fixed_rotation_variance: 0.001 # rad^2 (sigma~1.8deg; avoids rotational lag vs 0.01, tune down toward 1e-4 after replay verification)
+  fixed_rotation_variance: 0.01 # rad^2, preserve the validated fixed-mode gate until replay retuning
   diagnostic_stride: 10 # accepted frames; seed/rejection always reported
   match_max_translation: 2.0 # m, same-time innovation hard bound (engineering, not calibrated)
   match_max_rotation: 1.0 # rad, same-time innovation hard bound; < pi
-  max_consecutive_rejections: 20 # consecutive rejected LiDAR frames before triggering lock-loss FAULT (0 disables)
-  max_uncorrected_seconds: 3.0 # max sensor seconds without accepted LiDAR correction before FAULT (0 disables)
+  max_consecutive_rejections: 0 # optional consecutive-rejection fault, enable after replay verification
+  max_uncorrected_seconds: 0.0 # optional correction-age fault, enable after replay verification
   geometry:
     reference_length_m: 1.0
     variance_floor: 0.01 # normalized z variance; p=l_ref*z_p, angle=z_angle
@@ -130,8 +132,9 @@ mapping_module:
 # Static IMU initialization (world frame is gravity-aligned at startup)
 imu_init:
   init_time_seconds: 1.0
-  max_static_gyro_var: 0.001 # (rad/s)^2 norm upper bound
-  max_static_acce_var: 0.05  # (m/s^2)^2 norm upper bound
+  max_samples: 2000 # capacity for the chosen window and the actual IMU rate
+  max_static_gyro_var: 0.5 # (rad/s)^2 norm upper bound
+  max_static_acce_var: 0.6 # (m/s^2)^2 norm upper bound
   max_static_gyro_mean: 0.15 # rad/s, rejects rotation during init
   max_static_acce_norm_err: 1.0 # m/s^2, rejects linear acceleration during init
   gravity_norm: 9.81

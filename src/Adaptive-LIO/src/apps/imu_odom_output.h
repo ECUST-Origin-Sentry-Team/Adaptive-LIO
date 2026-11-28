@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <thread>
 #include <mutex>
 #include <glog/logging.h>
@@ -56,6 +57,7 @@ public:
     void SetTfStaleLimit(double seconds){if(std::isfinite(seconds) && seconds>=0.0)tf_stale_limit_s_=seconds;}
     void SetFaultStaleLimit(double seconds){if(std::isfinite(seconds) && seconds>=0.0)fault_stale_limit_s_=seconds;}
     void SetStatusPublisher(const rclcpp::Publisher<std_msgs::msg::String>::SharedPtr& pub){status_pub_=pub;}
+    void SetFirstPublishGuard(std::function<bool()> guard){first_publish_guard_=std::move(guard);}
     // Trace is opt-in, buffered, and flushed when the worker is stopped. The
     // steady clock separates sensor coverage from scheduling/transport latency.
     void TraceIngress(double stamp){Trace('C',stamp,0.);}
@@ -104,12 +106,12 @@ private:
         const auto now=std::chrono::steady_clock::now();
         const bool input_stale=now-last_input_>std::chrono::milliseconds(kInputStaleMs);
         const bool fault=faulted_ || (predictor && predictor->Faulted());
-        const bool valid=predictor && predictor->Publishable();
-        const std::string state=fault?"FAULT":!valid?"UNINITIALIZED":
-            (input_stale || predictor->Degraded()?"DEGRADED":"FRESH");
-        if(!force && state==last_health_ && now-last_status_<std::chrono::milliseconds(kStatusMinPeriodMs))return;
+        const bool valid=published_ && predictor && predictor->Publishable();
         const double age=predictor?predictor->CorrectionAge():std::numeric_limits<double>::infinity();
         const bool tf_suppressed=valid && tf_stale_limit_s_>0.0 && age>tf_stale_limit_s_;
+        const std::string state=fault?"FAULT":!valid?"UNINITIALIZED":
+            (input_stale || tf_suppressed || predictor->Degraded()?"DEGRADED":"FRESH");
+        if(!force && state==last_health_ && now-last_status_<std::chrono::milliseconds(kStatusMinPeriodMs))return;
         std::ostringstream json;json<<std::setprecision(17)
             <<"{\"state\":\""<<state<<"\",\"stamp\":"<<last_stamp_
             <<",\"correction_age_s\":";
@@ -137,6 +139,18 @@ private:
             predictor.Advance();
             if(replay)Trace('E',anchor,predictor.LastAccepted());
         };
+        auto check_stale_fault=[&]{
+            if(fault_stale_limit_s_<=0.0 || !predictor.Publishable())return false;
+            const double correction_age=predictor.CorrectionAge();
+            const double input_age=std::chrono::duration<double>(
+                std::chrono::steady_clock::now()-last_input_).count();
+            if(correction_age<=fault_stale_limit_s_ && input_age<=fault_stale_limit_s_)return false;
+            LOG(ERROR)<<"Odometry input timeout: correction_age_s="<<correction_age
+                <<" imu_silence_s="<<input_age<<" limit_s="<<fault_stale_limit_s_;
+            predictor.Fail();
+            Fail();
+            return true;
+        };
         auto publish_prediction=[&]{
             if(!predictor.Publishable() || faulted_)return;
             const auto state=predictor.Snapshot();
@@ -147,6 +161,7 @@ private:
             predictor.RecordStaleCheck();
             const double correction_age=predictor.CorrectionAge();
             const bool tf_suppressed=tf_stale_limit_s_>0.0 && correction_age>tf_stale_limit_s_;
+            if(tf_suppressed || (!published_ && predictor.Degraded()))return;
             const auto projected=zjloc::ProjectOdometry(state,predictor.AngularVelocity(),predictor.GyroVariance());
             nav_msgs::msg::Odometry odom;
             odom.header.stamp=get_ros_time(stamp);odom.header.frame_id=world_;odom.child_frame_id=child_;
@@ -160,6 +175,7 @@ private:
                 odom.pose.covariance[r*6+c]=projected.pose_cov(r,c);
                 odom.twist.covariance[r*6+c]=projected.twist_cov(r,c);
             }
+            if(!published_ && first_publish_guard_ && !first_publish_guard_())return;
             Trace('P',stamp,correction_age);
             odom_pub_->publish(odom);
             Trace('D',stamp,correction_age);
@@ -168,18 +184,13 @@ private:
             fixed.transform.translation.x=t_.x();fixed.transform.translation.y=t_.y();fixed.transform.translation.z=t_.z();
             fixed.transform.rotation.x=q_.x();fixed.transform.rotation.y=q_.y();fixed.transform.rotation.z=q_.z();fixed.transform.rotation.w=q_.w();
             if(tf_){
-                if(!tf_suppressed){
-                    geometry_msgs::msg::TransformStamped tf;
-                    tf.header=odom.header;tf.child_frame_id=child_;tf.transform.translation.x=pos.x();
-                    tf.transform.translation.y=pos.y();tf.transform.translation.z=pos.z();tf.transform.rotation=odom.pose.pose.orientation;
-                    tf_->sendTransform(std::vector<geometry_msgs::msg::TransformStamped>{tf,fixed});
-                } else {
-                    LOG_EVERY_N(WARNING,50)<<"Suppressing dynamic TF ("<<world_<<"->"<<child_
-                        <<") due to stale LIO correction age="<<correction_age
-                        <<"s (limit="<<tf_stale_limit_s_<<"s)";
-                    tf_->sendTransform(fixed);
-                }
+                geometry_msgs::msg::TransformStamped tf;
+                tf.header=odom.header;tf.child_frame_id=child_;tf.transform.translation.x=pos.x();
+                tf.transform.translation.y=pos.y();tf.transform.translation.z=pos.z();tf.transform.rotation=odom.pose.pose.orientation;
+                tf_->sendTransform(std::vector<geometry_msgs::msg::TransformStamped>{tf,fixed});
             }
+            if(!published_)LOG(INFO)<<"First fresh LiDAR-corrected odometry published";
+            published_=true;
             last_sensor_interval_=std::isfinite(last_published)?stamp-last_published:0.;
             last_published=stamp; last_stamp_=stamp;
             if(max_path_ && path_pub_->get_subscription_count()>0 && stamp-last_path>=path_period_s_){
@@ -194,8 +205,8 @@ private:
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait_for(lock,std::chrono::milliseconds(kWorkerWaitMs),[&]{return stopping_||faulted_||!imu_queue_.empty()||pending_.has_value();});
-                if(stopping_)break;
                 if(faulted_){lock.unlock();ReportStatus(&predictor,true);break;}
+                if(stopping_)break;
                 for(size_t i=0;i<kMaxBatchSize && !imu_queue_.empty();++i){
                     batch.push_back(std::move(imu_queue_.front()));imu_queue_.pop_front();
                 }
@@ -209,15 +220,11 @@ private:
                 if(faulted_)break;
                 predictor.Append(imu);advance();
                 if(predictor.Faulted()){Fail();break;}
-                if(fault_stale_limit_s_>0.0 && predictor.Publishable() &&
-                   predictor.CorrectionAge()>fault_stale_limit_s_){
-                    LOG(ERROR)<<"Output predictor correction age "<<predictor.CorrectionAge()
-                        <<"s exceeded hard fault limit "<<fault_stale_limit_s_<<"s";
-                    predictor.Fail();Fail();break;
-                }
+                if(check_stale_fault())break;
                 publish_prediction();
             }
             if(predictor.Faulted())Fail();
+            if(!faulted_ && batch.empty())check_stale_fault();
             ReportStatus(&predictor, faulted_.load());
             if(faulted_)break;
             const auto now=std::chrono::steady_clock::now();
@@ -250,9 +257,11 @@ private:
     static constexpr int kWorkerWaitMs = 100;
     double history_seconds_=2.0, prediction_limit_s_=0.5;
     double publish_period_s_=0.02, path_period_s_=0.1;
-    double tf_stale_limit_s_=1.0, fault_stale_limit_s_=0.0;
+    double tf_stale_limit_s_=0.0, fault_stale_limit_s_=0.0;
     std::mutex mutex_;std::condition_variable cv_;std::thread worker_;
     std::deque<zjloc::IMU> imu_queue_;std::optional<zjloc::LioStateUpdate> pending_;
     std::function<void()> fault_callback_;
+    std::function<bool()> first_publish_guard_;
+    bool published_=false;
     bool stopping_=false;std::atomic<bool> faulted_{false};
 };

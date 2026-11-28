@@ -6,13 +6,23 @@ This reconstruction starts from `ljb` 97a3b0e. It is a standalone frontend odome
 
 - `/odom`: predicted pose/twist/covariance at a real processed IMU stamp, target50Hz sensor time; strict stamp monotonicity. Recovery can change pose; continuity does not mean a correction-free/smoothed trajectory.
 - `/odom/lidar`: committed inner pose with pose covariance at measurement time. Twist is unset and must not be consumed as a measurement. Includes prediction-only committed frames following rejected registration; use `lio_quality` logs to distinguish accepted matches.
-- `/odom/status`: reliable/transient-local JSON String, approximately10Hz with immediate health transitions. `state` is UNINITIALIZED, FRESH, DEGRADED or FAULT. Fields: `stamp` (last published odometry stamp), `correction_age_s` (current predictor age, null if invalid), `input_stale`, `history_miss`, `last_publish_sensor_interval_s`.
+- `/odom/status`: reliable/transient-local JSON String, approximately 10 Hz with immediate health transitions. `state` is UNINITIALIZED, FRESH, DEGRADED or FAULT. Fields include `stamp` (last published odometry stamp), `correction_age_s`, `input_stale`, `tf_suppressed`, `history_miss` and `last_publish_sensor_interval_s`.
 
-Correction age is sensor prediction time minus last accepted LiDAR correction time. Age >0.5s marks DEGRADED without suppressing otherwise valid IMU output. ESKF covariance propagates with model noise; it is not a calibrated accuracy guarantee. No IMU consumed by the worker for >0.5s steady time marks stale input; this flag does not measure source freshness while a backlog is being consumed; no new odometry is fabricated. A confirmed input timestamp gap >50ms, nonfinite data, invalid propagation or application queue overflow latches FAULT. Restart the entire node after a fault; never silently reset only one chain.
+Correction age is sensor prediction time minus last accepted LiDAR correction time. By default, age above 0.5 s marks DEGRADED while valid IMU prediction keeps publishing. ESKF covariance propagates with model noise. No IMU consumed by the worker for more than 0.5 s marks stale input. Odometry publication requires real IMU samples. A confirmed input timestamp gap above 50 ms, nonfinite data, invalid propagation or application queue overflow latches FAULT after startup.
 
-Reliable KEEP_ALL IMU input uses a dedicated executor. Ensure compatible input publisher QoS. Middleware storage is not a real-time scheduling guarantee; the application queue is bounded20000 samples and faults on overflow.
+Reliable KEEP_LAST IMU input defaults to depth 2000 and uses a dedicated executor. Configure the subscription to match the publisher's QoS. The application queue holds up to 20000 samples and faults on overflow.
 
 Worker consumes <=4 IMUs before checking a new posterior. Each sample is appended AND propagated immediately, then checked for sensor-time publication eligibility. A delayed posterior is applied at its actual measurement time and replayed across retained IMU intervals. A posterior earlier than the2s retained window is rejected and counted, without stopping healthy prediction or clamping its timestamp. Pending posteriors must preserve sequence, anchor-time and accepted-correction-time ordering.
+
+## Startup and recovery
+
+The bundled configurations give the node 10 s to publish its first fresh odometry. Set `common.startup_timeout_seconds` to the startup budget for the vehicle. The default 0.25 s IMU stability window must elapse on both the message clock and the steady receive clock. The node then needs a stationary IMU initialization and the first accepted LiDAR registration after map seeding. Use the first FRESH status together with observed `/odom` and TF as the navigation readiness check.
+
+`run.launch.py` shares this deadline across the first process and at most one retry for a fault before odometry is published. `respawn:=false` disables the process retry. Faults after the first output exit without automatic restart, preserving the rule that a running navigation session has one odometry origin. The configured trace paths gain a `.retry` suffix on the retry.
+
+The bundled configurations leave correction-age TF cutoff and LiDAR lock-loss exit disabled. If enabled, the TF cutoff stops odometry and dynamic TF together. The optional output fault timeout applies to correction age and steady-clock IMU silence.
+
+After startup, the input gate can discard one timestamp outlier while waiting up to 50 ms for confirmation. The next accepted sample must still be continuous with the last accepted IMU. A repeated clock discontinuity or an expired confirmation window latches FAULT. Recovery preserves the existing filter, odometry origin and timestamps.
 
 ## Tracing and evaluation
 
@@ -27,6 +37,6 @@ Output trace is opt-in and flushes on Stop; abrupt termination may lose the buff
 
 `--trajectory_file /absolute/posterior.tum` exports fullprecision committed inner states. Evaluate this trajectory separately from `/odom`. APE requires ground truth, stated association tolerance, SE3 alignment without scale, and coverage. Do not infer accuracy improvement from uninterrupted publication.
 
-The compatibility member `counters.timeout` counts stale publishability checks, NOT rejected messages. Status checks may increment it too; derive degraded duration from age and timestamps, not this counter.
+The compatibility member `counters.timeout` counts stale publication attempts. Derive degraded duration from age and timestamps.
 
 See `benchmark/rebuild` at repository root for reproducible configs, baseline observer patch, tests and measured results. No shadow replay filter is implemented; profiling and deployment deadlines determine whether that additional architecture is needed.

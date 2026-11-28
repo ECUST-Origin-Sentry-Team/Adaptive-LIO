@@ -1,14 +1,52 @@
+import time
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 
 
+RETRY_STARTUP_EXIT_CODE = 75  # EstimatorStartup::kRetryStartupExitCode
+
+
+def launch_adaptive_lio(context, config_file, respawn):
+    started = time.monotonic()
+    retry_enabled = IfCondition(respawn).evaluate(context)
+
+    def attempt(retry=False, extra_env=None):
+        return Node(
+            package='adaptive_lio',
+            executable='adaptive_lio',
+            name='adaptive_lio',
+            output='screen',
+            arguments=[
+                '--config_file', config_file,
+                f'--startup_elapsed_seconds={time.monotonic() - started:.6f}',
+            ],
+            additional_env=extra_env,
+            on_exit=retry_initial_start if retry_enabled and not retry else None,
+        )
+
+    def retry_initial_start(event, context):
+        if context.is_shutdown or event.returncode != RETRY_STARTUP_EXIT_CODE:
+            return []
+        trace_paths = {
+            name: context.environment[name] + '.retry'
+            for name in ('ADAPTIVE_LIO_IMU_TRACE', 'ADAPTIVE_LIO_OUTPUT_TRACE')
+            if context.environment.get(name)
+        }
+        return [
+            LogInfo(msg='Adaptive-LIO failed before first odometry. Retrying once within the startup deadline.'),
+            attempt(retry=True, extra_env=trace_paths or None),
+        ]
+
+    return [attempt()]
+
+
 def generate_launch_description():
     # 定义参数
-    project = "adaptive_lio"
     adaptive_lio_cfg_dir = LaunchConfiguration("adaptive_lio_cfg_dir")
 
     adaptive_lio_dir = get_package_share_directory("adaptive_lio")
@@ -27,17 +65,11 @@ def generate_launch_description():
     declare_respawn_cmd = DeclareLaunchArgument(
         'respawn',
         default_value='true',
-        description='Automatically respawn adaptive_lio node after a fatal fault exit')
+        description='Retry once after a fault before the first odometry output')
 
-    # Adaptive LIO 节点
-    adaptive_lio_node = Node(
-        package=project,
-        executable=project,
-        name=project,
-        output='screen',
-        arguments=['--config_file', adaptive_lio_cfg_dir],
-        respawn=respawn,
-        respawn_delay=1.0,
+    adaptive_lio_node = OpaqueFunction(
+        function=launch_adaptive_lio,
+        args=[adaptive_lio_cfg_dir, respawn],
     )
 
     # RVIZ 可视化节点

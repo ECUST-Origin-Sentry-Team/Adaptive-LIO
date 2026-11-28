@@ -12,6 +12,7 @@
 #include "algo/match_quality.h"
 #include "algo/aux_time_crop.h"
 #include <atomic>
+#include <optional>
 #include "algo/static_imu_init.h"
 #include "lio/lio_utils.h"
 
@@ -36,12 +37,12 @@ namespace zjloc
      {
           std::string lidar_covariance_mode="fixed";
           double fixed_position_variance=0.01; // m^2, fixed-mode LiDAR translation observation variance
-          double fixed_rotation_variance=0.001; // rad^2, fixed-mode LiDAR rotation observation variance
+          double fixed_rotation_variance=0.01; // rad^2, fixed-mode LiDAR rotation observation variance
           GeometryOptions geometry;
           double match_max_translation=2.0; // metres, hard same-time innovation limit
           double match_max_rotation=1.0; // radians, hard same-time innovation limit
-          int max_consecutive_rejections=20; // <=0 disables consecutive-rejection fault
-          double max_uncorrected_seconds=3.0; // <=0 disables uncorrected-age fault
+          int max_consecutive_rejections=0; // 0 disables consecutive-rejection fault
+          double max_uncorrected_seconds=0.0; // 0 disables uncorrected-age fault
           int diagnostic_stride=10;
           double surf_res;
           bool log_print;
@@ -214,7 +215,7 @@ namespace zjloc
                                  std::vector<point3D> &keypoints, const cloudFrame *p_frame);
 
           // search neighbors
-          Neighborhood computeNeighborhoodDistribution(
+          std::optional<Neighborhood> computeNeighborhoodDistribution(
               const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &points);
 
           std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>>
@@ -257,6 +258,7 @@ namespace zjloc
           std::function<void()> fault_callback_;
           uint64_t state_sequence_=0;
           double last_accepted_lidar_stamp_=0;
+          bool has_lidar_correction_=false;
           int consecutive_rejections_=0;
           Vec3d gyro_measurement_variance_=Vec3d::Constant(1e-5);
           MatchQuality match_quality_;
@@ -305,7 +307,6 @@ namespace zjloc
           bool has_speed_log_baseline_ = false;
           std::chrono::steady_clock::time_point prev_speed_log_real_time_{};
           double prev_speed_log_data_time_ = 0.0;
-          bool has_last_dist_pos_ = false;
           Eigen::Vector3d last_dist_pos_ = Eigen::Vector3d::Zero();
           double cumulative_dist_ = 0.0;
      };

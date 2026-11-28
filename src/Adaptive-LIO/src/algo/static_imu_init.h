@@ -31,8 +31,8 @@ namespace zjloc
             double init_time_seconds_ = 1.0;            // 静止时间
             int init_imu_queue_max_size_ = 2000;        // 初始化IMU队列最大长度
             int static_odom_pulse_ = 5;                 // 静止时轮速计输出噪声
-            double max_static_gyro_var = 1e-3;          // 静态下陀螺测量方差范数上限 (rad/s)^2
-            double max_static_acce_var = 0.05;          // 静态下加计测量方差范数上限 (m/s^2)^2
+            double max_static_gyro_var = 0.5;           // 静态下陀螺测量方差范数上限 (rad/s)^2
+            double max_static_acce_var = 0.6;           // 静态下加计测量方差范数上限 (m/s^2)^2
             double max_static_gyro_mean = 0.15;         // 静态下陀螺均值模长上限 (rad/s)，过滤匀速旋转
             double max_static_acce_norm_err = 1.0;      // 静态下加计均值模长与重力的允许偏差 (m/s^2)
             double gravity_norm_ = 9.81;                // 重力大小
@@ -40,7 +40,7 @@ namespace zjloc
         };
 
         /// 构造函数
-        StaticIMUInit(Options options = Options()) : options_(options) {}
+        explicit StaticIMUInit(Options options = Options());
 
         /// 添加IMU数据
         bool AddIMU(const IMU &imu);
@@ -72,8 +72,6 @@ namespace zjloc
         Vec3d mean_acc_ = Vec3d::Zero(); // 加速度均值，用来初始化world系
         bool is_static_ = false;         // 标志车辆是否静止
         std::deque<IMU> init_imu_deque_; // 初始化用的数据
-        double current_time_ = 0.0;      // 当前时间
-        double init_start_time_ = 0.0;   // 静止的初始时间
     };
 
 } // namespace zjloc

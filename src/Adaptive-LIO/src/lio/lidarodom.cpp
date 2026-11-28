@@ -195,6 +195,8 @@ namespace zjloc
                auto init_node = yaml["imu_init"];
                if (init_node["init_time_seconds"])
                     imu_init_options.init_time_seconds_ = init_node["init_time_seconds"].as<double>();
+               if (init_node["max_samples"])
+                    imu_init_options.init_imu_queue_max_size_ = init_node["max_samples"].as<int>();
                if (init_node["max_static_gyro_var"])
                     imu_init_options.max_static_gyro_var = init_node["max_static_gyro_var"].as<double>();
                if (init_node["max_static_acce_var"])
@@ -580,12 +582,8 @@ namespace zjloc
                {
                     laser_topic = "dist";
                     const Eigen::Vector3d t = pred_pose.translation();
-                    if (has_last_dist_pos_)
-                    {
-                         cumulative_dist_ += (t - last_dist_pos_).norm();
-                    }
+                    cumulative_dist_ += (t - last_dist_pos_).norm();
                     last_dist_pos_ = t;
-                    has_last_dist_pos_ = true;
                     pub_data_to_ros(laser_topic, cumulative_dist_, 0);
                } },
                                          "pub scalar data");
@@ -686,6 +684,7 @@ namespace zjloc
           {
                consecutive_rejections_ = 0;
                last_accepted_lidar_stamp_ = meas.lidar_end_time_;
+               has_lidar_correction_ = has_lidar_correction_ || !reg.seed;
                RegisterCommittedPoints(posterior.nav.GetSE3(), p_frame->point_surf);
           }
           else
@@ -697,7 +696,7 @@ namespace zjloc
           if (state_callback_)
           {
                state_callback_({posterior, ++state_sequence_,
-                                last_accepted_lidar_stamp_, gyro_measurement_variance_});
+                                last_accepted_lidar_stamp_, gyro_measurement_variance_, has_lidar_correction_});
           }
 
           const double match_ms = std::chrono::duration<double, std::milli>(
@@ -842,14 +841,12 @@ namespace zjloc
           return match_quality_.usable;
      }
 
-     Neighborhood lidarodom_m::computeNeighborhoodDistribution(const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &points)
+     std::optional<Neighborhood> lidarodom_m::computeNeighborhoodDistribution(const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &points)
      {
           Neighborhood neighborhood;
           if (points.empty())
           {
-               neighborhood.a2D = 0.0;
-               neighborhood.normal = Eigen::Vector3d::UnitZ();
-               return neighborhood;
+               return std::nullopt;
           }
           // Compute the normals
           Eigen::Vector3d barycenter(Eigen::Vector3d(0, 0, 0));
@@ -876,9 +873,7 @@ namespace zjloc
           Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(covariance_Matrix);
           if (es.info() != Eigen::Success)
           {
-               neighborhood.a2D = 0.0;
-               neighborhood.normal = Eigen::Vector3d::UnitZ();
-               return neighborhood;
+               return std::nullopt;
           }
 
           double sigma_1 = sqrt(std::abs(es.eigenvalues()[2]));
@@ -886,24 +881,19 @@ namespace zjloc
           double sigma_3 = sqrt(std::abs(es.eigenvalues()[0]));
           if (!std::isfinite(sigma_1) || !std::isfinite(sigma_2) || !std::isfinite(sigma_3) || sigma_1 < 1e-12)
           {
-               // Degenerate (coincident) neighborhood: return zero planarity so caller skips this point.
-               neighborhood.a2D = 0.0;
-               neighborhood.normal = Eigen::Vector3d::UnitZ();
-               return neighborhood;
+               return std::nullopt;
           }
 
           Eigen::Vector3d normal = es.eigenvectors().col(0);
           if (!normal.allFinite() || normal.norm() < 1e-12)
           {
-               neighborhood.a2D = 0.0;
-               neighborhood.normal = Eigen::Vector3d::UnitZ();
-               return neighborhood;
+               return std::nullopt;
           }
           neighborhood.normal = normal.normalized();
           neighborhood.a2D = (sigma_2 - sigma_3) / sigma_1;
           if (!std::isfinite(neighborhood.a2D))
           {
-               neighborhood.a2D = 0.0;
+               return std::nullopt;
           }
 
           return neighborhood;
@@ -912,19 +902,6 @@ namespace zjloc
      void lidarodom_m::addSurfCostFactor(std::vector<ceres::CostFunction *> &surf,
                                          std::vector<point3D> &keypoints, const cloudFrame *p_frame)
      {
-
-          auto estimatePointNeighborhood = [&](std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &vector_neighbors,
-                                               Eigen::Vector3d &location, double &planarity_weight)
-          {
-               auto neighborhood = computeNeighborhoodDistribution(vector_neighbors);
-               planarity_weight = std::pow(neighborhood.a2D, options_.power_planarity);
-
-               if (neighborhood.normal.dot(p_frame->p_state->translation_begin - location) < 0)
-               {
-                    neighborhood.normal = -1.0 * neighborhood.normal;
-               }
-               return neighborhood;
-          };
 
           double lambda_weight = std::abs(options_.weight_alpha);
           double lambda_neighborhood = std::abs(options_.weight_neighborhood);
@@ -984,18 +961,18 @@ namespace zjloc
                 if (vector_neighbors.size() < required_neighbors)
                      continue;
 
-                double weight;
-
-                Eigen::Vector3d location = keypoint.point;
-
-                auto neighborhood = estimatePointNeighborhood(vector_neighbors, location /*raw_point*/, weight);
-
-                if (neighborhood.a2D < options_.sparse_min_planarity)
+                auto neighborhood = computeNeighborhoodDistribution(vector_neighbors);
+                if (!neighborhood || neighborhood->a2D < options_.sparse_min_planarity)
                 {
                      continue;
                 }
 
-                weight = lambda_weight * weight + lambda_neighborhood *
+                if (neighborhood->normal.dot(p_frame->p_state->translation_begin - keypoint.point) < 0)
+                {
+                     neighborhood->normal = -neighborhood->normal;
+                }
+                const double planarity_weight = std::pow(neighborhood->a2D, options_.power_planarity);
+                const double weight = lambda_weight * planarity_weight + lambda_neighborhood *
                                                       std::exp(-(vector_neighbors[0] -
                                                                  keypoint.point)
                                                                     .norm() /
@@ -1005,17 +982,14 @@ namespace zjloc
                double point_to_plane_dist;
                for (int i(0); i < options_.num_closest_neighbors; ++i)
                {
-                    point_to_plane_dist = std::abs((keypoint.point - vector_neighbors[i]).transpose() * neighborhood.normal);
+                    point_to_plane_dist = std::abs((keypoint.point - vector_neighbors[i]).transpose() * neighborhood->normal);
 
                     if (point_to_plane_dist < options_.max_dist_to_plane_icp)
                     {
 
                          num_residuals++;
 
-                         Eigen::Vector3d norm_vector = neighborhood.normal;
-                         norm_vector.normalize();
-
-                         candidates.push_back({keypoint.end_point,vector_neighbors[i],norm_vector,weight});
+                         candidates.push_back({keypoint.end_point,vector_neighbors[i],neighborhood->normal,weight});
 
                          if (num_residuals >= candidate_budget) break;
 

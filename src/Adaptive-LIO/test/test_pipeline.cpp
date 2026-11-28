@@ -38,11 +38,13 @@ struct LidarOdomTestAccess {
         };
         auto seed=measure(1.,Vec3d::Zero());l.ProcessMeasurements(seed);
         require(updates==1 && products==1 && keyframes==1,"seed products");
+        require(!update.has_lidar_correction,"map seed allowed startup odometry without a LiDAR correction");
         require(l.match_quality_.residuals==0 && !l.geometry_quality_.valid,"seed invented geometry");
         require(l.eskf_.GetNominalState().p_.norm()<1e-12,"seed corrected pose");
         for(const auto& v:l.voxel_map)for(const auto& pt:v.second.points)require(pt.norm()<5,"publish-only aux entered map");
         auto accepted=measure(1.04,Vec3d(.04,-.03,.02));l.ProcessMeasurements(accepted);
         require(updates==2 && products==2 && keyframes==2,"accepted frame rejected");
+        require(update.has_lidar_correction,"first accepted registration did not enable startup odometry");
         require(l.geometry_quality_.rank==6,"synthetic full rank");
         require(update.state.nav.p_.norm()>1e-6,"accepted frame had no correction");
         require((keyframe_pose.translation()-update.state.nav.p_).norm()<1e-12,"keyframe candidate leak");
@@ -53,6 +55,7 @@ struct LidarOdomTestAccess {
         const size_t map_before=MapSize(l);const double last=update.last_accepted_lidar_stamp;
         auto rejected=measure(1.08,Vec3d::Zero(),true);l.ProcessMeasurements(rejected);
         require(updates==3 && products==2 && keyframes==2,"rejected frame published");
+        require(update.has_lidar_correction,"a rejected frame revoked odometry readiness");
         require(MapSize(l)==map_before && update.last_accepted_lidar_stamp==last,"rejected frame changed map/freshness");
         require((l.current_state->translation-update.state.nav.p_).norm()<1e-12,"rejected cache stale");
         auto recover=measure(1.12,Vec3d(.04,-.03,.02));l.ProcessMeasurements(recover);

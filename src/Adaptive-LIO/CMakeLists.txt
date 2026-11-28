@@ -103,6 +103,9 @@ install(DIRECTORY
 
 if(BUILD_TESTING)
   enable_testing()
+  add_executable(adaptive_lio_startup_test test/test_estimator_startup.cpp)
+  target_include_directories(adaptive_lio_startup_test PRIVATE src)
+  add_test(NAME adaptive_lio_startup COMMAND adaptive_lio_startup_test)
   add_executable(adaptive_lio_continuity_test test/test_output_continuity.cpp)
   target_include_directories(adaptive_lio_continuity_test PRIVATE src thirdparty)
   add_test(NAME adaptive_lio_continuity COMMAND adaptive_lio_continuity_test)

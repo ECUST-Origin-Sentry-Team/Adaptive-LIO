@@ -34,7 +34,7 @@ struct Harness {
     std::vector<nav_msgs::msg::Odometry> odom;
     std::vector<std::string> statuses;
     bool callback_finite = true;
-    explicit Harness(const std::string& name) {
+    explicit Harness(const std::string& name, double tf_limit = 0.0, double fault_limit = 0.0) {
         node = std::make_shared<rclcpp::Node>(name);
         const std::string prefix = "/test_" + name;
         odom_pub = node->create_publisher<nav_msgs::msg::Odometry>(prefix + "/odom", 10000);
@@ -58,6 +58,8 @@ struct Harness {
         output = std::make_unique<ImuOdomOutput>(nav_msgs::msg::Path{}, odom_pub, path_pub, node->get_clock(), nullptr, "odom", "aft_mapped");
         output->SetStatusPublisher(status_pub);
         output->SetMaxPathPoses(0);
+        output->SetTfStaleLimit(tf_limit);
+        output->SetFaultStaleLimit(fault_limit);
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while ((odom_pub->get_subscription_count() == 0 || status_pub->get_subscription_count() == 0)
                && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(10ms);
@@ -161,13 +163,35 @@ void fault_case(bool nonfinite) {
     require(h.count() == count, "latched fault resumed output");
     std::cout << "PASS " << (nonfinite ? "nonfinite" : "80ms_gap") << " fault_status=1 post_fault_odom=0\n";
 }
+void optional_timeouts() {
+    {
+        Harness h("stale_tf", .04);
+        h.initialize();
+        for (int i = 1; i <= 40; ++i) h.sample(1 + i*.005);
+        h.wait_status("DEGRADED");
+        {
+            std::lock_guard<std::mutex> lock(h.mutex);
+            require(Harness::stamp(h.odom.back()) <= 1.04 + 1e-7, "odometry continued after TF cutoff");
+        }
+        h.output->OnState(posterior(1.2, 2));
+        for (int i = 41; i <= 48; ++i) h.sample(1 + i*.005);
+        h.wait_stamp(1.22);
+        h.wait_status("FRESH");
+    }
+    {
+        Harness h("input_timeout", 0.0, .3);
+        h.initialize();
+        h.wait_status("FAULT");
+        require(h.count() == 1, "input timeout fabricated odometry");
+    }
+}
 }
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
     int result = 0;
     try {
         delay_case(.75, "delay075"); delay_case(1.5, "delay150"); delay_case(2.5, "delay250");
-        burst_and_silence(); fault_case(false); fault_case(true);
+        burst_and_silence(); fault_case(false); fault_case(true); optional_timeouts();
         std::cout << "ALL ROS OUTPUT ADAPTER TESTS PASSED\n";
     } catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; result = 1; }
     rclcpp::shutdown(); return result;

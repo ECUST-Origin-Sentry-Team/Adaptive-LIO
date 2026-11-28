@@ -6,10 +6,23 @@
 #include "common/math_utils.h"
 
 #include <cmath>
+#include <stdexcept>
 #include <glog/logging.h>
 
 namespace zjloc
 {
+    StaticIMUInit::StaticIMUInit(Options options) : options_(options)
+    {
+        const auto nonnegative = [](double value) { return std::isfinite(value) && value >= 0.0; };
+        if (!nonnegative(options_.init_time_seconds_) || options_.init_time_seconds_ == 0.0 ||
+            options_.init_imu_queue_max_size_ < 10 ||
+            !nonnegative(options_.max_static_gyro_var) || !nonnegative(options_.max_static_acce_var) ||
+            !nonnegative(options_.max_static_gyro_mean) || !nonnegative(options_.max_static_acce_norm_err) ||
+            !nonnegative(options_.gravity_norm_) || options_.gravity_norm_ == 0.0)
+        {
+            throw std::invalid_argument("imu_init requires positive duration and gravity, nonnegative finite thresholds, and max_samples >= 10");
+        }
+    }
 
     bool StaticIMUInit::AddIMU(const IMU &imu)
     {
@@ -25,12 +38,6 @@ namespace zjloc
             return false;
         }
 
-        if (init_imu_deque_.empty())
-        {
-            // 记录初始静止时间
-            init_start_time_ = imu.timestamp_;
-        }
-
         // 记入初始化队列
         init_imu_deque_.push_back(imu);
 
@@ -44,9 +51,12 @@ namespace zjloc
         while (init_imu_deque_.size() > static_cast<size_t>(options_.init_imu_queue_max_size_))
         {
             init_imu_deque_.pop_front();
+            if (imu.timestamp_ - init_imu_deque_.front().timestamp_ < options_.init_time_seconds_)
+            {
+                throw std::runtime_error("imu_init.max_samples cannot cover init_time_seconds at the observed IMU rate");
+            }
         }
 
-        current_time_ = imu.timestamp_;
         const double window_span = init_imu_deque_.back().timestamp_ - init_imu_deque_.front().timestamp_;
         if (window_span >= options_.init_time_seconds_)
         {
