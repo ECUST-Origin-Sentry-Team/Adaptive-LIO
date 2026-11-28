@@ -8,13 +8,15 @@ struct ImuQualityOptions {
     Vec3d gyro_limit=Vec3d::Zero(); // rad/s, zero = unknown/disabled per axis
     Vec3d accel_limit=Vec3d::Zero(); // m/s^2 AFTER gnorm, zero = unknown/disabled
     double saturation_ratio=.95;
+    double max_gap_seconds=.05; // fatal IMU inter-sample gap threshold (seconds)
     double hold_seconds=0.; // default fail closed; experimental finite-axis hold only when explicitly enabled
     double noise_multiplier=100.; // variance multiplier on held channels, not a new baseline Q
     int recovery_samples=3;
     bool Valid() const {
         return gyro_limit.allFinite() && accel_limit.allFinite() && (gyro_limit.array()>=0).all() &&
             (accel_limit.array()>=0).all() && std::isfinite(saturation_ratio) && saturation_ratio>0 && saturation_ratio<=1 &&
-            std::isfinite(hold_seconds) && hold_seconds>=0 && hold_seconds<=.05 &&
+            std::isfinite(max_gap_seconds) && max_gap_seconds>0 &&
+            std::isfinite(hold_seconds) && hold_seconds>=0 && hold_seconds<=max_gap_seconds &&
             std::isfinite(noise_multiplier) && noise_multiplier>=1 && recovery_samples>=1;
     }
 };
@@ -22,14 +24,14 @@ class ImuQualityGate {
 public:
     enum class Decision { Forward, Drop, Fault };
     explicit ImuQualityGate(ImuQualityOptions options={}) : options_(options) {
-        if(!options.Valid())throw std::invalid_argument("Invalid IMU quality options (SI units; hold <=50 ms)");
+        if(!options.Valid())throw std::invalid_argument("Invalid IMU quality options (SI units; hold <= max_gap_seconds)");
         healthy_stamp_.fill(-std::numeric_limits<double>::infinity());
     }
     Decision Process(IMU& sample) {
         if(faulted_)return Decision::Fault;
         if(!std::isfinite(sample.timestamp_)){sample.quality_.reasons|=ImuQuality::NonFinite;return Fault();}
         const double dt=sample.timestamp_-last_stamp_;
-        if(sample.timestamp_<last_stamp_-1. || (std::isfinite(last_stamp_) && dt>.05)) {
+        if(sample.timestamp_<last_stamp_-1. || (std::isfinite(last_stamp_) && dt>options_.max_gap_seconds)) {
             sample.quality_.reasons|=ImuQuality::TimeFault;return Fault();
         }
         if(sample.timestamp_<=last_stamp_){sample.quality_.reasons|=ImuQuality::Stale;return Decision::Drop;}

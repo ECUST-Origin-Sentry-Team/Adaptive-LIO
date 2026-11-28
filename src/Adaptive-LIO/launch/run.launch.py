@@ -18,11 +18,16 @@ def generate_launch_description():
         description="Path to the adaptive_lio config file",
     )
     rviz = LaunchConfiguration('rviz', default='true')
+    respawn = LaunchConfiguration('respawn')
 
     declare_rviz_cmd = DeclareLaunchArgument(
         'rviz',
         default_value='true',
         description='Set "true" to launch rviz')
+    declare_respawn_cmd = DeclareLaunchArgument(
+        'respawn',
+        default_value='true',
+        description='Automatically respawn adaptive_lio node after a fatal fault exit')
 
     # Adaptive LIO 节点
     adaptive_lio_node = Node(
@@ -31,6 +36,8 @@ def generate_launch_description():
         name=project,
         output='screen',
         arguments=['--config_file', adaptive_lio_cfg_dir],
+        respawn=respawn,
+        respawn_delay=1.0,
     )
 
     # RVIZ 可视化节点
@@ -48,6 +55,7 @@ def generate_launch_description():
     ld = LaunchDescription(
         [
             declare_rviz_cmd,
+            declare_respawn_cmd,
             declare_adaptive_lio_cfg_dir,
             adaptive_lio_node,
             # rviz_group,

@@ -81,6 +81,7 @@ namespace zjloc
           bool enable_aux_bundle_fusion = true;
           double aux_lidar_time_offset = 0.0; // corrected_aux_time = raw_aux_time + offset
           double aux_lidar_sync_margin = 0.01;
+          double max_imu_gap_s = 0.05; // unified fatal IMU inter-sample gap threshold
 
      };
 
@@ -113,8 +114,20 @@ namespace zjloc
           void pushData(IMUPtr imu);
 
           void run();
-          void RequestStop() { stopping_.store(true); cond.notify_all(); }
-          void Fail() { if(fault_callback_)fault_callback_(); RequestStop(); }
+          void RequestStop() {
+               {
+                    std::lock_guard<std::mutex> lk(mtx_buf);
+                    stopping_.store(true);
+               }
+               cond.notify_all();
+          }
+          void Fail() {
+               if (!faulted_.exchange(true) && fault_callback_) {
+                    fault_callback_();
+               }
+               RequestStop();
+          }
+          bool Faulted() const { return faulted_.load(); }
           void SetFaultCallback(std::function<void()> callback) { fault_callback_=std::move(callback); }
           void SetStateCallback(std::function<void(const LioStateUpdate&)> callback) { state_callback_=std::move(callback); }
 
@@ -192,6 +205,7 @@ namespace zjloc
           bool imu_need_init_ = true; // 是否需要估计IMU初始零偏
           std::atomic<int> index_frame{1};
           std::atomic<bool> stopping_{false};
+          std::atomic<bool> faulted_{false};
           lioOptions_m options_{};
           cloud_pub_m cloud_pub_options;
           size_t min_aux_points_ = 100;

@@ -149,6 +149,14 @@ namespace zjloc
                 if(options_.lidar_covariance_mode=="adaptive") LOG(WARNING)<<"adaptive R is experimental and requires independent calibration";
 
           }
+          if (node["imu_quality"] && node["imu_quality"]["max_gap_seconds"])
+          {
+               options_.max_imu_gap_s = node["imu_quality"]["max_gap_seconds"].as<double>();
+               if (!std::isfinite(options_.max_imu_gap_s) || options_.max_imu_gap_s <= 0.0)
+               {
+                    throw std::runtime_error("imu_quality.max_gap_seconds must be finite and positive");
+               }
+          }
           if (node["cloud_pub"])
           {
                auto pub_node = node["cloud_pub"];
@@ -250,6 +258,7 @@ namespace zjloc
                return !std::isfinite(p.timestamp)||!p.raw_point.allFinite();
           }),msg.end());
           if (is_aux) SortFinitePoints(msg);
+          bool queue_overflow = false;
           {
                // getMeasureMents() reads all lidar/imu queues while holding mtx_buf.
                // Use the same mutex for writes to avoid data races under high-rate callbacks.
@@ -279,13 +288,19 @@ namespace zjloc
                     }
 
                     if(lidar_buffer_.size()>=200){
-                         LOG(ERROR)<<"LiDAR queue overflow; restart node";Fail();return;
+                         queue_overflow = true;
+                    } else {
+                         lidar_buffer_.push_back(std::move(msg));
+                         time_buffer_.push_back(data);
+                         ingress_time_buffer_.push_back(ingress_time);
+                         last_timestamp_lidar_ = data.first;
                     }
-                    lidar_buffer_.push_back(std::move(msg));
-                    time_buffer_.push_back(data);
-                    ingress_time_buffer_.push_back(ingress_time);
-                    last_timestamp_lidar_ = data.first;
                }
+          }
+          if (queue_overflow) {
+               LOG(ERROR)<<"LiDAR queue overflow; triggering fault";
+               Fail();
+               return;
           }
           cond.notify_one();
      }
@@ -297,6 +312,7 @@ namespace zjloc
                return;
           }
           const double timestamp = imu->timestamp_;
+          bool queue_overflow = false;
           {
                std::lock_guard<std::mutex> lk(mtx_buf);
                if (!std::isfinite(timestamp))
@@ -321,9 +337,17 @@ namespace zjloc
                }
 
                if(stopping_) return;
-               if(imu_buffer_.size()>=20000){LOG(ERROR)<<"LIO IMU queue overflow; restart node";Fail();return;}
-               last_timestamp_imu_ = timestamp;
-               imu_buffer_.emplace_back(imu);
+               if(imu_buffer_.size()>=20000){
+                    queue_overflow = true;
+               } else {
+                    last_timestamp_imu_ = timestamp;
+                    imu_buffer_.emplace_back(imu);
+               }
+          }
+          if (queue_overflow) {
+               LOG(ERROR)<<"LIO IMU queue overflow; triggering fault";
+               Fail();
+               return;
           }
           cond.notify_one();
      }
@@ -1339,6 +1363,7 @@ namespace zjloc
           {
                // 读取初始零偏，设置ESKF
                zjloc::ESKFD::Options options;
+               options.max_imu_gap_ = options_.max_imu_gap_s;
                // 噪声由初始化器估计
                // options.gyro_var_ = sqrt(imu_init_.GetCovGyro()[0]);
                // options.acce_var_ = sqrt(imu_init_.GetCovAcce()[0]);

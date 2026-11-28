@@ -20,9 +20,10 @@ struct LioStateUpdate {
 // A subsequent interval starts at the posterior time, never at the raw left time.
 inline bool PropagateInterval(ESKFD& filter, const IMU& left, const IMU& right, double to) {
     const double from = filter.GetNominalState().timestamp_;
+    const double max_gap = filter.MaxImuGap();
     if (!std::isfinite(to) || right.timestamp_ <= left.timestamp_ ||
         from < left.timestamp_-1e-9 || to > right.timestamp_+1e-9 || to <= from ||
-        right.timestamp_-left.timestamp_>.05+1e-12 ||
+        right.timestamp_-left.timestamp_>max_gap+1e-12 ||
         !left.quality_.Usable() || !right.quality_.Usable() ||
         !left.gyro_.allFinite() || !left.acce_.allFinite() ||
         !right.gyro_.allFinite() || !right.acce_.allFinite()) return false;

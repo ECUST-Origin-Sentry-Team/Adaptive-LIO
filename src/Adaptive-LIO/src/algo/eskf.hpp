@@ -43,6 +43,7 @@ namespace zjloc
 
             /// IMU 测量与零偏参数
             double imu_dt_ = 0.01; // IMU测量间隔
+            double max_imu_gap_ = 0.0; // <=0 derives 5*imu_dt_ for legacy compatibility
             // Legacy discrete covariance increments at imu_dt_; scale by dt/imu_dt_.
             // Values are variances/increments, NOT standard deviations or calibrated PSD.
             double gyro_var_ = 1e-5;      // 姿态离散协方差增量
@@ -53,6 +54,8 @@ namespace zjloc
             /// 其他配置
             bool update_bias_gyro_ = true; // 是否更新陀螺bias
             bool update_bias_acce_ = true; // 是否更新加计bias
+
+            double MaxImuGap() const { return max_imu_gap_ > 0.0 ? max_imu_gap_ : 5.0 * imu_dt_; }
         };
 
         struct Snapshot {
@@ -74,6 +77,7 @@ namespace zjloc
                 !n.R_.matrix().allFinite() || !s.covariance.allFinite() ||
                 !s.process_noise.allFinite() || !std::isfinite(s.options.imu_dt_) ||
                 s.options.imu_dt_ <= 0 ||
+                !std::isfinite(s.options.max_imu_gap_) || s.options.max_imu_gap_ < 0 ||
                 !std::isfinite(s.options.gyro_var_) || s.options.gyro_var_ < 0 ||
                 !std::isfinite(s.options.acce_var_) || s.options.acce_var_ < 0 ||
                 !std::isfinite(s.options.bias_gyro_var_) || s.options.bias_gyro_var_ < 0 ||
@@ -140,6 +144,8 @@ namespace zjloc
 
         /// 获取速度
         VecT GetNominalVel() const { return v_; }
+
+        double MaxImuGap() const { return options_.MaxImuGap(); }
 
         void SetInitialTime(const double t) { current_time_ = t; }
 
@@ -224,8 +230,9 @@ namespace zjloc
     bool ESKF<S>::Predict(const IMU &imu)
     {
         const double dt = imu.timestamp_ - current_time_;
+        const double max_gap = options_.MaxImuGap();
         if (!imu.quality_.Usable() || !std::isfinite(dt) || !imu.gyro_.allFinite() || !imu.acce_.allFinite() ||
-            !(options_.imu_dt_ > 0) || dt <= 0 || dt > 5*options_.imu_dt_) return false;
+            !(options_.imu_dt_ > 0) || !(max_gap > 0) || dt <= 0 || dt > max_gap) return false;
         const Mat3T old_r = R_.matrix();
         const VecT a = old_r * (imu.acce_ - ba_) + g_;
         const VecT new_p = p_ + v_*dt + S(0.5)*a*dt*dt;

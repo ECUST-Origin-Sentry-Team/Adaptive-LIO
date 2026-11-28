@@ -58,10 +58,15 @@ public:
     void SetFaultCallback(std::function<void()> callback){fault_callback_=std::move(callback);}
     void Fail(){if(!faulted_.exchange(true) && fault_callback_)fault_callback_();cv_.notify_one();}
     void OnImu(const IMUPtr& imu){
-        std::lock_guard<std::mutex> lock(mutex_);
-        if(stopping_ || faulted_)return;
-        if(imu_queue_.size()>=20000){Fail();return;}
-        imu_queue_.push_back(*imu);Trace('I',imu->timestamp_,double(imu_queue_.size()));cv_.notify_one();
+        bool overflow = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(stopping_ || faulted_)return;
+            if(imu_queue_.size()>=20000){overflow=true;}
+            else {imu_queue_.push_back(*imu);Trace('I',imu->timestamp_,double(imu_queue_.size()));}
+        }
+        if(overflow){Fail();return;}
+        cv_.notify_one();
     }
     void OnState(const zjloc::LioStateUpdate& state){
         std::lock_guard<std::mutex> lock(mutex_);

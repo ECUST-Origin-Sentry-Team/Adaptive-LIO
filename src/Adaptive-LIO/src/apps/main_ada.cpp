@@ -439,14 +439,72 @@ int main(int argc, char **argv)
         }
     }
 
+    struct FaultSupervisor
+    {
+        void AttachExecutors(rclcpp::Executor *main_exec, rclcpp::Executor *imu_exec)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            main_exec_ = main_exec;
+            imu_exec_ = imu_exec;
+            if (faulted_.load())
+            {
+                CancelLocked();
+            }
+        }
+        void DetachExecutors()
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            main_exec_ = nullptr;
+            imu_exec_ = nullptr;
+        }
+        void Trigger(const char *source)
+        {
+            if (faulted_.exchange(true))
+            {
+                return;
+            }
+            LOG(ERROR) << "FaultSupervisor triggered by " << source << "; exiting node for clean restart";
+            if (imu_odom_output)
+            {
+                imu_odom_output->Fail();
+            }
+            if (lio)
+            {
+                lio->RequestStop();
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            CancelLocked();
+        }
+        bool Faulted() const { return faulted_.load(); }
+
+    private:
+        void CancelLocked()
+        {
+            if (imu_exec_)
+            {
+                imu_exec_->cancel();
+            }
+            if (main_exec_)
+            {
+                main_exec_->cancel();
+            }
+        }
+        std::atomic<bool> faulted_{false};
+        std::mutex mutex_;
+        rclcpp::Executor *main_exec_ = nullptr;
+        rclcpp::Executor *imu_exec_ = nullptr;
+    };
+
+    FaultSupervisor fault_supervisor;
+
     std::ofstream posterior_trajectory;
     if(!FLAGS_trajectory_file.empty()){
         posterior_trajectory.open(FLAGS_trajectory_file);
         if(!posterior_trajectory)throw std::runtime_error("cannot open trajectory_file");
         posterior_trajectory<<std::setprecision(17);
     }
-    lio->SetFaultCallback([] { imu_odom_output->Fail(); });
-    imu_odom_output->SetFaultCallback([] { lio->RequestStop(); });
+    lio->SetFaultCallback([&] { fault_supervisor.Trigger("lio"); });
+    imu_odom_output->SetFaultCallback([&] { fault_supervisor.Trigger("imu_odom_output"); });
     imu_odom_output->Start();
     scan_publish_worker=std::thread(scan_publish_run);
     lio->SetStateCallback([&](const zjloc::LioStateUpdate& state) {
@@ -674,6 +732,7 @@ int main(int argc, char **argv)
         vector_option("gyro_limit_rad_s",imu_quality_options.gyro_limit);
         vector_option("accel_limit_m_s2",imu_quality_options.accel_limit);
         if(iq["saturation_ratio"])imu_quality_options.saturation_ratio=iq["saturation_ratio"].as<double>();
+        if(iq["max_gap_seconds"])imu_quality_options.max_gap_seconds=iq["max_gap_seconds"].as<double>();
         if(iq["hold_seconds"])imu_quality_options.hold_seconds=iq["hold_seconds"].as<double>();
         if(iq["noise_multiplier"])imu_quality_options.noise_multiplier=iq["noise_multiplier"].as<double>();
         if(iq["recovery_samples"])imu_quality_options.recovery_samples=iq["recovery_samples"].as<int>();
@@ -715,11 +774,15 @@ int main(int argc, char **argv)
     executor.add_node(node);
     rclcpp::executors::SingleThreadedExecutor imu_executor;
     imu_executor.add_callback_group(imu_callback_group,node->get_node_base_interface());
+    fault_supervisor.AttachExecutors(&executor, &imu_executor);
     std::thread imu_spin([&]{
-        try {imu_executor.spin();}
-        catch(const std::exception& e){LOG(ERROR)<<"IMU executor failed: "<<e.what();lio->Fail();}
+        try {
+            if(!fault_supervisor.Faulted())imu_executor.spin();
+        }
+        catch(const std::exception& e){LOG(ERROR)<<"IMU executor failed: "<<e.what();fault_supervisor.Trigger("imu_executor");}
     });
-    executor.spin();
+    if(!fault_supervisor.Faulted())executor.spin();
+    fault_supervisor.DetachExecutors();
     imu_executor.cancel();
     if(imu_spin.joinable())imu_spin.join();
 
@@ -767,5 +830,5 @@ int main(int argc, char **argv)
     delete lio;lio=nullptr;
     delete convert;convert=nullptr;
     LOG(INFO)<<"All estimator and global ROS owners released";
-    return 0;
+    return fault_supervisor.Faulted() ? 1 : 0;
 }
