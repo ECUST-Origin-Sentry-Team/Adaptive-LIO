@@ -47,12 +47,9 @@ void sub_sample_frame(std::vector<point3D> &frame, double size_voxel)
 {
      tsl::robin_map<voxel, point3D> grid;
      grid.reserve(size_t(frame.size() / 4.));
-     voxel vox;
      for (int i = 0; i < (int)frame.size(); i++)
      {
-          vox.x = static_cast<short>(frame[i].point[0] / size_voxel);
-          vox.y = static_cast<short>(frame[i].point[1] / size_voxel);
-          vox.z = static_cast<short>(frame[i].point[2] / size_voxel);
+          const voxel vox = voxel::coordinates(frame[i].point, size_voxel);
           if (grid.find(vox) == grid.end())
                grid[vox] = frame[i];
      }
@@ -77,12 +74,9 @@ void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keyp
      tsl::robin_map<voxel, size_t> selected;
      selected.reserve(std::max<size_t>(frame.size() / 4, 1));
 
-     voxel vox;
      for (size_t i = 0; i < frame.size(); ++i)
      {
-          vox.x = static_cast<short>(frame[i].point[0] / size_voxel_subsampling);
-          vox.y = static_cast<short>(frame[i].point[1] / size_voxel_subsampling);
-          vox.z = static_cast<short>(frame[i].point[2] / size_voxel_subsampling);
+          const voxel vox = voxel::coordinates(frame[i].point, size_voxel_subsampling);
           if (selected.find(vox) == selected.end())
           {
                selected[vox] = i;
@@ -103,10 +97,7 @@ void subSampleFrame(std::vector<point3D> &frame, double size_voxel)
      grid.rehash(frame.size());
      for (int i = 0; i < (int)frame.size(); i++)
      {
-          auto kx = static_cast<short>(frame[i].point[0] / size_voxel);
-          auto ky = static_cast<short>(frame[i].point[1] / size_voxel);
-          auto kz = static_cast<short>(frame[i].point[2] / size_voxel);
-          grid[voxel(kx, ky, kz)].push_back(frame[i]);
+          grid[voxel::coordinates(frame[i].point, size_voxel)].push_back(frame[i]);
      }
      frame.clear();
      frame.reserve(grid.size());

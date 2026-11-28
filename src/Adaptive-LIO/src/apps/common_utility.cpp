@@ -5,10 +5,7 @@ void subSampleFrame0(std::vector<point3D> &frame, double size_voxel)
      std::tr1::unordered_map<voxel, std::vector<point3D>, std::hash<voxel>> grid;
      for (int i = 0; i < (int)frame.size(); i++)
      {
-          auto kx = static_cast<short>(frame[i].raw_point[0] / size_voxel);
-          auto ky = static_cast<short>(frame[i].raw_point[1] / size_voxel);
-          auto kz = static_cast<short>(frame[i].raw_point[2] / size_voxel);
-          grid[voxel(kx, ky, kz)].push_back(frame[i]);
+          grid[voxel::coordinates(frame[i].raw_point, size_voxel)].push_back(frame[i]);
      }
      frame.resize(0);
      int step = 0;

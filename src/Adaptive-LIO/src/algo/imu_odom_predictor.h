@@ -36,6 +36,7 @@ inline bool PropagateInterval(ESKFD& filter, const IMU& left, const IMU& right, 
 // Single-owner core. Call only from the propagation worker (or a test thread).
 class ImuOdomPredictor {
 public:
+    static constexpr size_t kMaxHistorySamples = 20000;
     struct Counters {
         uint64_t invalid_imu=0, stale_imu=0, invalid_state=0, stale_state=0;
         uint64_t history_miss=0, gap=0, applied=0, timeout=0;
@@ -54,7 +55,7 @@ public:
         history_.push_back(imu);
         // Keep the sample immediately before the history cutoff.
         while (history_.size()>2 && (history_[1].timestamp_<imu.timestamp_-history_seconds_ ||
-                                    history_.size()>20000)) history_.pop_front();
+                                    history_.size()>kMaxHistorySamples)) history_.pop_front();
         return true;
     }
     bool Submit(const LioStateUpdate& update) {

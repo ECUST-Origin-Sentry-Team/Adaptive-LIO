@@ -133,6 +133,8 @@ namespace zjloc
                 OPTION_CLAUSE(odometry_node, options_, max_consecutive_rejections, int);
                 OPTION_CLAUSE(odometry_node, options_, max_uncorrected_seconds, double);
                 OPTION_CLAUSE(odometry_node, options_, diagnostic_stride, int);
+                OPTION_CLAUSE(odometry_node, options_, ceres_max_inner_iterations, int);
+                OPTION_CLAUSE(odometry_node, options_, ceres_num_threads, int);
                 auto geometry=odometry_node["geometry"];
                 if(geometry) {
                     if(geometry["reference_length_m"]) options_.geometry.reference_length=geometry["reference_length_m"].as<double>();
@@ -148,7 +150,8 @@ namespace zjloc
                     !std::isfinite(options_.match_max_rotation) || options_.match_max_rotation<=0 || options_.match_max_rotation>=M_PI ||
                     options_.max_consecutive_rejections<0 || !std::isfinite(options_.max_uncorrected_seconds) || options_.max_uncorrected_seconds<0 ||
                     options_.diagnostic_stride<1 || options_.min_num_residuals<1 || options_.max_num_residuals<options_.min_num_residuals || options_.max_num_residuals>100000 ||
-                    options_.max_num_iteration<1 || options_.min_number_neighbors<3 || options_.num_closest_neighbors<1 ||
+                    options_.max_num_iteration<1 || options_.ceres_max_inner_iterations<1 || options_.ceres_num_threads<1 ||
+                    options_.min_number_neighbors<3 || options_.num_closest_neighbors<1 ||
                     options_.num_closest_neighbors>options_.min_number_neighbors ||
                     !std::isfinite(options_.weight_alpha+options_.weight_neighborhood) ||
                     std::abs(options_.weight_alpha)+std::abs(options_.weight_neighborhood)<=0)
@@ -292,7 +295,7 @@ namespace zjloc
                          LOG(WARNING)<<"drop out-of-order aux packet"; return;
                     }
                     // Aux is optional: discard oldest complete packets on backlog.
-                    if(aux_lidar_buffer_.size()>=200){aux_lidar_buffer_.pop_front();aux_lidar_time_buffer_.pop_front();aux_point_cursor_=0;}
+                    if(aux_lidar_buffer_.size()>=options_.aux_lidar_queue_capacity){aux_lidar_buffer_.pop_front();aux_lidar_time_buffer_.pop_front();aux_point_cursor_=0;}
                     aux_lidar_buffer_.push_back(std::move(msg));
                     aux_lidar_time_buffer_.push_back(data);
                }
@@ -309,7 +312,7 @@ namespace zjloc
                          return;
                     }
 
-                    if(lidar_buffer_.size()>=200){
+                    if(lidar_buffer_.size()>=options_.lidar_queue_capacity){
                          queue_overflow = true;
                     } else {
                          lidar_buffer_.push_back(std::move(msg));
@@ -359,7 +362,7 @@ namespace zjloc
                }
 
                if(stopping_) return;
-               if(imu_buffer_.size()>=20000){
+               if(imu_buffer_.size()>=options_.imu_queue_capacity){
                     queue_overflow = true;
                } else {
                     last_timestamp_imu_ = timestamp;
@@ -397,19 +400,24 @@ namespace zjloc
                          std::chrono::duration<double, std::milli>(process_end - m.ingress_time_).count());
 
                     {
-                         auto real_time = std::chrono::steady_clock::now();
-                         static std::chrono::steady_clock::time_point prev_real_time = real_time;
-
-                         if (real_time - prev_real_time > std::chrono::seconds(5))
+                         const auto real_time = std::chrono::steady_clock::now();
+                         const double data_time = m.lidar_end_time_;
+                         if (!has_speed_log_baseline_)
                          {
-                              auto data_time = m.lidar_end_time_;
-                              static double prev_data_time = data_time;
-                              auto delta_real = std::chrono::duration_cast<std::chrono::milliseconds>(real_time - prev_real_time).count() * 0.001;
-                              auto delta_sim = data_time - prev_data_time;
-                              printf("Processing the rosbag at %.1fX speed.", delta_sim / delta_real);
-
-                              prev_data_time = data_time;
-                              prev_real_time = real_time;
+                              has_speed_log_baseline_ = true;
+                              prev_speed_log_real_time_ = real_time;
+                              prev_speed_log_data_time_ = data_time;
+                         }
+                         else if (real_time - prev_speed_log_real_time_ > std::chrono::seconds(5))
+                         {
+                              const double delta_real = std::chrono::duration<double>(real_time - prev_speed_log_real_time_).count();
+                              const double delta_sim = data_time - prev_speed_log_data_time_;
+                              if (delta_real > 0.0)
+                              {
+                                   printf("Processing the rosbag at %.1fX speed.", delta_sim / delta_real);
+                              }
+                              prev_speed_log_data_time_ = data_time;
+                              prev_speed_log_real_time_ = real_time;
                          }
                     }
                }
@@ -623,12 +631,14 @@ namespace zjloc
                     if(index_frame%8==0)
                     {
                          laser_topic = "dist";
-                         static Eigen::Vector3d last_t = Eigen::Vector3d::Zero();
-                         Eigen::Vector3d t = pred_pose.translation();
-                         static double dist = 0;
-                         dist += (t - last_t).norm();
-                         last_t = t;
-                         pub_data_to_ros(laser_topic, dist, 0);
+                         const Eigen::Vector3d t = pred_pose.translation();
+                         if (has_last_dist_pos_)
+                         {
+                              cumulative_dist_ += (t - last_dist_pos_).norm();
+                         }
+                         last_dist_pos_ = t;
+                         has_last_dist_pos_ = true;
+                         pub_data_to_ros(laser_topic, cumulative_dist_, 0);
                     } },
                                               "pub scalar data");
           }
@@ -711,8 +721,8 @@ namespace zjloc
           std::mt19937_64 rng(0); // reproducible selection, independent of previous rejected frames
           std::shuffle(keypoints.begin(), keypoints.end(), rng);
           ceres::Solver::Options solver_options;
-          solver_options.max_num_iterations = 5;
-          solver_options.num_threads = 3;
+          solver_options.max_num_iterations = options_.ceres_max_inner_iterations;
+          solver_options.num_threads = options_.ceres_num_threads;
           solver_options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
           for (int iter=0; iter<options_.max_num_iteration; ++iter) {
                for (auto& point : keypoints) point.point = end_quat * point.end_point + end_t;
@@ -723,7 +733,7 @@ namespace zjloc
                ceres::Problem problem;
                problem.AddParameterBlock(end_quat.coeffs().data(), 4, new ceres::EigenQuaternionManifold);
                problem.AddParameterBlock(end_t.data(), 3);
-               auto* loss = factors.empty() ? nullptr : new ceres::HuberLoss(0.5);
+               auto* loss = factors.empty() ? nullptr : new ceres::HuberLoss(kLidarHuberDelta);
                for (auto* factor : factors)
                     problem.AddResidualBlock(factor, loss, end_t.data(), end_quat.coeffs().data());
                if (match_quality_.residuals < options_.min_num_residuals) {match_quality_.reason="insufficient_support";return false;}
@@ -967,9 +977,10 @@ namespace zjloc
                return {};
           }
 
-          short kx = static_cast<short>(point[0] / size_voxel_map);
-          short ky = static_cast<short>(point[1] / size_voxel_map);
-          short kz = static_cast<short>(point[2] / size_voxel_map);
+          const voxel center_voxel = voxel::coordinates(point, size_voxel_map);
+          const int32_t kx = center_voxel.x;
+          const int32_t ky = center_voxel.y;
+          const int32_t kz = center_voxel.z;
 
           // Collect all valid candidates first, then select KNN with nth_element.
           // This avoids per-candidate heap maintenance while preserving exact KNN semantics.
@@ -982,11 +993,11 @@ namespace zjloc
           }
 
           voxel voxel_temp(kx, ky, kz);
-          for (short kxx = kx - nb_voxels_visited; kxx < kx + nb_voxels_visited + 1; ++kxx)
+          for (int32_t kxx = kx - nb_voxels_visited; kxx < kx + nb_voxels_visited + 1; ++kxx)
           {
-               for (short kyy = ky - nb_voxels_visited; kyy < ky + nb_voxels_visited + 1; ++kyy)
+               for (int32_t kyy = ky - nb_voxels_visited; kyy < ky + nb_voxels_visited + 1; ++kyy)
                {
-                    for (short kzz = kz - nb_voxels_visited; kzz < kz + nb_voxels_visited + 1; ++kzz)
+                    for (int32_t kzz = kz - nb_voxels_visited; kzz < kz + nb_voxels_visited + 1; ++kzz)
                     {
                          voxel_temp.x = kxx;
                          voxel_temp.y = kyy;
@@ -1061,11 +1072,9 @@ namespace zjloc
                                      int max_num_points_in_voxel, double min_distance_points,
                                      int min_num_points)
      {
-          short kx = static_cast<short>(point[0] / voxel_size);
-          short ky = static_cast<short>(point[1] / voxel_size);
-          short kz = static_cast<short>(point[2] / voxel_size);
+          const voxel key = voxel::coordinates(point, voxel_size);
 
-          voxelHashMap::iterator search = map.find(voxel(kx, ky, kz));
+          voxelHashMap::iterator search = map.find(key);
 
           if (search != map.end())
           {
@@ -1098,7 +1107,7 @@ namespace zjloc
                {
                     voxelBlock block(max_num_points_in_voxel);
                     block.AddPoint(point);
-                    map[voxel(kx, ky, kz)] = std::move(block);
+                    map[key] = std::move(block);
                }
           }
      }

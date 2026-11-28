@@ -86,6 +86,11 @@ namespace zjloc
           double aux_lidar_time_offset = 0.0; // corrected_aux_time = raw_aux_time + offset
           double aux_lidar_sync_margin = 0.01;
           double max_imu_gap_s = 0.05; // unified fatal IMU inter-sample gap threshold
+          int ceres_max_inner_iterations = 5;
+          int ceres_num_threads = 3;
+          size_t lidar_queue_capacity = 200;
+          size_t aux_lidar_queue_capacity = 200;
+          size_t imu_queue_capacity = 20000;
 
      };
 
@@ -271,6 +276,14 @@ namespace zjloc
           Eigen::Vector3d last_map_maintenance_translation_ = Eigen::Vector3d::Zero();
           Eigen::Quaterniond last_map_maintenance_rotation_ = Eigen::Quaterniond::Identity();
           int last_map_maintenance_frame_ = 0;
+
+          // Per-instance runtime diagnostic state (avoids static local leakage across instances/tests).
+          bool has_speed_log_baseline_ = false;
+          std::chrono::steady_clock::time_point prev_speed_log_real_time_{};
+          double prev_speed_log_data_time_ = 0.0;
+          bool has_last_dist_pos_ = false;
+          Eigen::Vector3d last_dist_pos_ = Eigen::Vector3d::Zero();
+          double cumulative_dist_ = 0.0;
      };
 }
 

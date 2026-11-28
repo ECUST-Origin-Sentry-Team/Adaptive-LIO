@@ -1,6 +1,8 @@
 #ifndef CLOUD_MAP_HPP_
 #define CLOUD_MAP_HPP_
 // c++
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <math.h>
 #include <thread>
@@ -40,7 +42,7 @@ struct voxel
 
      voxel() = default;
 
-     voxel(short x, short y, short z) : x(x), y(y), z(z) {}
+     voxel(int32_t x, int32_t y, int32_t z) : x(x), y(y), z(z) {}
 
      bool operator==(const voxel &vox) const { return x == vox.x && y == vox.y && z == vox.z; }
 
@@ -51,14 +53,14 @@ struct voxel
 
      inline static voxel coordinates(const Eigen::Vector3d &point, double voxel_size)
      {
-          return {short(point.x() / voxel_size),
-                  short(point.y() / voxel_size),
-                  short(point.z() / voxel_size)};
+          return {static_cast<int32_t>(std::floor(point.x() / voxel_size)),
+                  static_cast<int32_t>(std::floor(point.y() / voxel_size)),
+                  static_cast<int32_t>(std::floor(point.z() / voxel_size))};
      }
 
-     short x;
-     short y;
-     short z;
+     int32_t x = 0;
+     int32_t y = 0;
+     int32_t z = 0;
 };
 
 struct voxelBlock
@@ -97,7 +99,9 @@ namespace std
                const size_t kP1 = 73856093;
                const size_t kP2 = 19349669;
                const size_t kP3 = 83492791;
-               return vox.x * kP1 + vox.y * kP2 + vox.z * kP3;
+               return (static_cast<std::size_t>(vox.x) * kP1) ^
+                      (static_cast<std::size_t>(vox.y) * kP2) ^
+                      (static_cast<std::size_t>(vox.z) * kP3);
           }
      };
 }

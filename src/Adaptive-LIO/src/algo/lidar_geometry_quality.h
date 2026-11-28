@@ -3,6 +3,8 @@
 #include <vector>
 #include <algorithm>
 namespace zjloc {
+// Shared Huber loss delta for Ceres point-to-plane registration and IRLS geometry diagnostics.
+inline constexpr double kLidarHuberDelta = 0.5;
 struct LidarCorrespondence { Vec3d end_imu, anchor_world, normal_world; double weight=1.; };
 struct GeometryOptions {
     double reference_length=1.; // metres; z translation is p/reference_length
@@ -34,8 +36,8 @@ inline LidarGeometryQuality EvaluateLidarGeometry(const std::vector<LidarCorresp
         if(!c.end_imu.allFinite() || !c.anchor_world.allFinite() || !c.normal_world.allFinite() ||
            std::abs(c.normal_world.norm()-1)>1e-6 || !std::isfinite(c.weight) || c.weight<=0) return result;
         const double weighted_residual=c.weight*c.normal_world.dot(rotation*c.end_imu+position-c.anchor_world);
-        // Huber delta=.5 on the ACTUAL weighted Ceres residual. Nonnegative IRLS approximation.
-        const double robust=std::abs(weighted_residual)<=.5 ? 1. : .5/std::abs(weighted_residual);
+        // Huber delta on the ACTUAL weighted Ceres residual. Nonnegative IRLS approximation.
+        const double robust=std::abs(weighted_residual)<=kLidarHuberDelta ? 1. : kLidarHuberDelta/std::abs(weighted_residual);
         const auto J=PointPlaneJacobian(c.end_imu,c.normal_world,rotation);
         result.information.noalias()+=c.weight*c.weight*robust*J.transpose()*J;
     }

@@ -66,7 +66,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if(stopping_ || faulted_)return;
-            if(imu_queue_.size()>=20000){overflow=true;}
+            if(imu_queue_.size()>=kMaxImuQueueSize){overflow=true;}
             else {imu_queue_.push_back(*imu);Trace('I',imu->timestamp_,double(imu_queue_.size()));}
         }
         if(overflow){Fail();return;}
@@ -88,12 +88,12 @@ private:
     void ReportStatus(zjloc::ImuOdomPredictor* predictor,bool force=false){
         if(!status_pub_)return;
         const auto now=std::chrono::steady_clock::now();
-        const bool input_stale=now-last_input_>std::chrono::milliseconds(500);
+        const bool input_stale=now-last_input_>std::chrono::milliseconds(kInputStaleMs);
         const bool fault=faulted_ || (predictor && predictor->Faulted());
         const bool valid=predictor && predictor->Publishable();
         const std::string state=fault?"FAULT":!valid?"UNINITIALIZED":
             (input_stale || predictor->Degraded()?"DEGRADED":"FRESH");
-        if(!force && state==last_health_ && now-last_status_<std::chrono::milliseconds(100))return;
+        if(!force && state==last_health_ && now-last_status_<std::chrono::milliseconds(kStatusMinPeriodMs))return;
         const double age=predictor?predictor->CorrectionAge():std::numeric_limits<double>::infinity();
         const bool tf_suppressed=valid && tf_stale_limit_s_>0.0 && age>tf_stale_limit_s_;
         std::ostringstream json;json<<std::setprecision(17)
@@ -129,7 +129,7 @@ private:
             const double stamp=state.nav.timestamp_;
             // Downsample by real sensor time; never restamp or interpolate an
             // absent IMU sample. Check every sample, including catch-up bursts.
-            if(stamp<=last_published || stamp-last_published<.02-1e-6)return;
+            if(stamp<=last_published || stamp-last_published<publish_period_s_-1e-6)return;
             predictor.RecordStaleCheck();
             const double correction_age=predictor.CorrectionAge();
             const bool tf_suppressed=tf_stale_limit_s_>0.0 && correction_age>tf_stale_limit_s_;
@@ -168,7 +168,7 @@ private:
             }
             last_sensor_interval_=std::isfinite(last_published)?stamp-last_published:0.;
             last_published=stamp; last_stamp_=stamp;
-            if(max_path_ && path_pub_->get_subscription_count()>0 && stamp-last_path>=.1){
+            if(max_path_ && path_pub_->get_subscription_count()>0 && stamp-last_path>=path_period_s_){
                 geometry_msgs::msg::PoseStamped ps;ps.header=odom.header;ps.pose=odom.pose.pose;
                 path_.header=odom.header;path_.poses.push_back(ps);
                 if(path_.poses.size()>max_path_)path_.poses.erase(path_.poses.begin(),path_.poses.end()-max_path_);
@@ -179,10 +179,10 @@ private:
             std::deque<zjloc::IMU> batch;std::optional<zjloc::LioStateUpdate> update;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait_for(lock,std::chrono::milliseconds(100),[&]{return stopping_||faulted_||!imu_queue_.empty()||pending_.has_value();});
+                cv_.wait_for(lock,std::chrono::milliseconds(kWorkerWaitMs),[&]{return stopping_||faulted_||!imu_queue_.empty()||pending_.has_value();});
                 if(stopping_)break;
                 if(faulted_){lock.unlock();ReportStatus(&predictor,true);break;}
-                for(size_t i=0;i<4 && !imu_queue_.empty();++i){
+                for(size_t i=0;i<kMaxBatchSize && !imu_queue_.empty();++i){
                     batch.push_back(std::move(imu_queue_.front()));imu_queue_.pop_front();
                 }
                 update=std::move(pending_);pending_.reset();
@@ -229,7 +229,13 @@ private:
     std::string world_,child_,base_="base_link";
     Vec3d t_=Vec3d::Zero();Eigen::Quaterniond q_=Eigen::Quaterniond::Identity();
     nav_msgs::msg::Path path_;size_t max_path_=300;
+    static constexpr size_t kMaxImuQueueSize = 20000;
+    static constexpr size_t kMaxBatchSize = 4;
+    static constexpr int kInputStaleMs = 500;
+    static constexpr int kStatusMinPeriodMs = 100;
+    static constexpr int kWorkerWaitMs = 100;
     double history_seconds_=2.0, prediction_limit_s_=0.5;
+    double publish_period_s_=0.02, path_period_s_=0.1;
     double tf_stale_limit_s_=1.0, fault_stale_limit_s_=0.0;
     std::mutex mutex_;std::condition_variable cv_;std::thread worker_;
     std::deque<zjloc::IMU> imu_queue_;std::optional<zjloc::LioStateUpdate> pending_;
