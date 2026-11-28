@@ -69,6 +69,7 @@ public:
         last_stamp_=sample.timestamp_;return Decision::Forward;
     }
     bool Faulted() const{return faulted_;}
+    double LastAcceptedStamp() const { return last_stamp_; }
 private:
     Decision Fault(){faulted_=true;return Decision::Fault;}
     ImuQualityOptions options_;

@@ -1,10 +1,49 @@
 #include "algo/imu_odom_predictor.h"
+#include "apps/imu_diagnostics.h"
 #include <iostream>
 #include <stdexcept>
 using namespace zjloc;
 void require(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
 IMU sample(double t){return IMU(t,Vec3d(.2,-.1,.3),Vec3d(.1,.2,9.8));}
+
+void test_diagnostic_fields() {
+    ImuQualityGate gate;
+    auto imu = sample(10.0);
+    require(gate.Process(imu) == ImuQualityGate::Decision::Forward, "diagnostic anchor");
+    ImuDiagnosticSample event;
+    event.raw_stamp = 10.060;
+    event.last_raw_stamp = 10.055;
+    event.last_accepted_stamp = gate.LastAcceptedStamp();
+    event.receive_dt_ms = 6.0;
+    event.consecutive_drops = 11;
+    imu = sample(event.raw_stamp);
+    require(gate.Process(imu, true) == ImuQualityGate::Decision::Drop, "diagnostic isolated outlier");
+    event.RecordQuality(imu.quality_);
+    auto fields = event.Format(.05);
+    require(fields.find("type=FORWARD_GAP") != std::string::npos, "diagnostic forward direction");
+    require(fields.find("raw_dt_ms=5.000 accepted_dt_ms=60.000") != std::string::npos, "diagnostic separates raw and accepted gaps");
+    require(fields.find("receive_dt_ms=6.000 max_gap_ms=50.000 threshold_ms=50.000 excess_ms=10.000") != std::string::npos,
+            "diagnostic gap threshold and excess");
+    require(fields.find("consecutive_drops=11 reason=8") != std::string::npos, "diagnostic drop count and reason");
+    require(gate.LastAcceptedStamp() == 10.0, "isolated outlier changed the diagnostic watermark");
+
+    event.raw_stamp = 8.8;
+    imu = sample(event.raw_stamp);
+    gate.Process(imu, true);
+    event.RecordQuality(imu.quality_);
+    fields = event.Format(.05);
+    require(fields.find("type=BACKWARD_JUMP") != std::string::npos, "diagnostic rollback direction");
+    require(fields.find("threshold_ms=1000.000 excess_ms=200.000") != std::string::npos, "diagnostic rollback threshold and excess");
+
+    event = ImuDiagnosticSample{};
+    event.reasons = ImuQuality::NonFinite;
+    fields = event.Format(.05);
+    require(fields.find("type=NONFINITE_STAMP raw_stamp=n/a last_raw_stamp=n/a last_accepted_stamp=n/a") != std::string::npos,
+            "diagnostic missing samples and invalid stamp");
+}
+
 int main(){try {
+    test_diagnostic_fields();
     using Decision=ImuQualityGate::Decision;
     ImuQualityOptions options;options.gyro_limit=Vec3d::Constant(2);options.accel_limit=Vec3d::Constant(20);
     ImuQualityGate no_hold(options);auto s=sample(1.);require(no_hold.Process(s)==Decision::Forward,"healthy");
@@ -56,5 +95,5 @@ int main(){try {
     s=sample(1.030);s.gyro_.x()=2;require(expired.Process(s)==Decision::Fault,"unbounded hold");
     ImuQualityGate uninitialized(options);s=sample(1);s.acce_.z()=30;
     require(uninitialized.Process(s)==Decision::Fault,"hold before healthy reference");
-    std::cout<<"PASS saturation axes, NaN, timing/reset/gap, default stop, bounded hold/recovery, interval quality union, late replay state/P equality, Q restoration\n";
+    std::cout<<"PASS saturation axes, NaN, timing/reset/gap, fault diagnostics, default stop, bounded hold/recovery, interval quality union, late replay state/P equality, Q restoration\n";
 } catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

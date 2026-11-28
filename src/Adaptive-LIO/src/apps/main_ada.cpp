@@ -42,6 +42,7 @@
 #include "preprocess/cloud_convert/cloud_convert2.h"
 #include "lio/lidarodom.h"
 #include "apps/estimator_startup.h"
+#include "apps/imu_diagnostics.h"
 #include "apps/imu_odom_output.h"
 
 #include "scantext_module/Mapping.hpp"
@@ -593,13 +594,41 @@ int main(int argc, char **argv)
     // All access to the outlier deadline is serialized by the IMU callback group.
     std::optional<Startup::Clock::time_point> timestamp_recovery_deadline;
     rclcpp::TimerBase::SharedPtr timestamp_recovery_timer;
+    // Diagnostic history is also confined to the IMU callback group.
+    double last_raw_imu_stamp = std::numeric_limits<double>::quiet_NaN();
+    std::optional<Startup::Clock::time_point> last_raw_imu_receive_time;
+    std::uint64_t consecutive_imu_drops = 0;
+    zjloc::ImuDiagnosticSample isolated_imu;
+    const auto imu_diagnostic_phase = [&](Startup::Phase phase) {
+        switch (phase) {
+            case Startup::Phase::Starting:
+                return std::isfinite(first_forwarded_imu_stamp.load()) ? "STARTUP_ESTIMATOR" : "STARTUP_IMU_WINDOW";
+            case Startup::Phase::Running: return "RUNNING";
+            case Startup::Phase::StartupFault: return "STARTUP_FAULT";
+            case Startup::Phase::RuntimeFault: return "RUNTIME_FAULT";
+            case Startup::Phase::TimedOut: return "STARTUP_TIMEOUT";
+        }
+        return "UNKNOWN";
+    };
+    const auto format_imu_diagnostic = [&](const zjloc::ImuDiagnosticSample& sample, Startup::Phase phase) {
+        return std::string(" phase=") + imu_diagnostic_phase(phase) + ' ' +
+               sample.Format(imu_quality_options.max_gap_seconds);
+    };
+    const auto recovery_wait_ms = std::chrono::duration<double, std::milli>(timestamp_recovery_wait).count();
     const auto clear_timestamp_recovery = [&] {
         timestamp_recovery_deadline.reset();
         timestamp_recovery_timer->cancel();
     };
-    const auto expire_timestamp_recovery = [&] {
+    const auto expire_timestamp_recovery = [&](std::optional<double> late_stamp) {
         clear_timestamp_recovery();
-        LOG(ERROR) << "IMU time outlier was not followed by a continuous sample before the deadline";
+        auto diagnostic = isolated_imu;
+        diagnostic.consecutive_drops = consecutive_imu_drops;
+        LOG(ERROR) << "IMU time outlier was not followed by a continuous sample before the deadline"
+                   << " [IMU_TIME_FAULT]" << format_imu_diagnostic(diagnostic, startup.GetPhase())
+                   << " action=FAULT trigger=RECOVERY_TIMEOUT recovery_wait_ms=" << recovery_wait_ms
+                   << " deadline_source=" << (late_stamp ? "IMU_CALLBACK" : "TIMER")
+                   << std::fixed << std::setprecision(9)
+                   << " last_seen_raw_stamp=" << late_stamp.value_or(last_raw_imu_stamp);
         lio->Fail();
     };
     const auto lidar_input_ready = [&](const auto &header) {
@@ -710,12 +739,20 @@ int main(int argc, char **argv)
     {
         if (startup.Failed()) return;
         const auto received = Startup::Clock::now();
+        const double stamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
         if (timestamp_recovery_deadline && received >= *timestamp_recovery_deadline)
         {
-            expire_timestamp_recovery();
+            expire_timestamp_recovery(stamp);
             return;
         }
-        const double stamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
+        zjloc::ImuDiagnosticSample diagnostic;
+        diagnostic.raw_stamp = stamp;
+        diagnostic.last_raw_stamp = last_raw_imu_stamp;
+        diagnostic.last_accepted_stamp = imu_quality_gate.LastAcceptedStamp();
+        if (last_raw_imu_receive_time)
+            diagnostic.receive_dt_ms = std::chrono::duration<double, std::milli>(received - *last_raw_imu_receive_time).count();
+        last_raw_imu_stamp = stamp;
+        last_raw_imu_receive_time = received;
         if (imu_odom_output)
         {
             imu_odom_output->TraceIngress(stamp);
@@ -726,10 +763,19 @@ int main(int argc, char **argv)
             Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
             Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z) * gnorm);
         // Once, after SI conversion: share processed values AND immutable quality with both chains.
+        const auto phase_at_check = startup.GetPhase();
         const bool probe_time_outlier =
-            startup.GetPhase() == Startup::Phase::Running && !timestamp_recovery_deadline;
+            phase_at_check == Startup::Phase::Running && !timestamp_recovery_deadline;
         const auto decision = imu_quality_gate.Process(*imu, probe_time_outlier);
         const bool waiting_for_imu = !std::isfinite(first_forwarded_imu_stamp.load());
+        if (decision == zjloc::ImuQualityGate::Decision::Forward) {
+            diagnostic.consecutive_drops = consecutive_imu_drops;
+            consecutive_imu_drops = 0;
+        } else {
+            diagnostic.consecutive_drops = ++consecutive_imu_drops;
+        }
+        diagnostic.RecordQuality(imu->quality_);
+        const auto diagnostic_fields = [&] { return format_imu_diagnostic(diagnostic, phase_at_check); };
         if (imu_trace.is_open())
         {
             imu_trace << std::setprecision(17) << imu->timestamp_ << ' '
@@ -738,15 +784,20 @@ int main(int argc, char **argv)
         }
         if (decision == zjloc::ImuQualityGate::Decision::Fault)
         {
+            const bool recovering = timestamp_recovery_deadline.has_value();
             if (timestamp_recovery_deadline) clear_timestamp_recovery();
+            const char* event = diagnostic.IsTimeFault() ? " [IMU_TIME_FAULT]" : " [IMU_QUALITY_FAULT]";
             if (waiting_for_imu)
             {
-                LOG_EVERY_N(WARNING, 50) << "Restarting startup IMU stability window. reason=" << imu->quality_.reasons;
+                LOG_EVERY_N(WARNING, 50) << "Restarting startup IMU stability window." << event
+                                         << diagnostic_fields() << " action=RESET_STARTUP_WINDOW";
                 imu_quality_gate = zjloc::ImuQualityGate(imu_quality_options);
                 startup_imu.Reset();
                 return;
             }
-            LOG_FIRST_N(ERROR, 1) << "IMU quality/time fault; stopped both chains. reason=" << imu->quality_.reasons;
+            LOG_FIRST_N(ERROR, 1) << "IMU quality/time fault; stopped both chains." << event
+                                  << diagnostic_fields() << " action=FAULT"
+                                  << " recovery_pending=" << (recovering ? "true" : "false");
             lio->Fail();
             return;
         }
@@ -756,17 +807,24 @@ int main(int argc, char **argv)
             {
                 timestamp_recovery_deadline = received + timestamp_recovery_wait;
                 timestamp_recovery_timer->reset();
-                LOG_EVERY_N(WARNING, 50) << "Discarded IMU time outlier; checking continuity of the next sample";
+                isolated_imu = diagnostic;
+                LOG_EVERY_N(WARNING, 50) << "Discarded IMU time outlier; checking continuity of the next sample"
+                                         << " [IMU_TIME_FAULT]" << diagnostic_fields()
+                                         << " action=DROP recovery_wait_ms=" << recovery_wait_ms;
                 return;
             }
             if (waiting_for_imu) startup_imu.Reset();
-            LOG_EVERY_N(WARNING, 200) << "drop invalid/stale IMU reason=" << imu->quality_.reasons;
+            LOG_EVERY_N(WARNING, 200) << "drop invalid/stale IMU [IMU_DROP]"
+                                      << diagnostic_fields() << " action=DROP";
             return;
         }
         if (timestamp_recovery_deadline)
         {
             clear_timestamp_recovery();
-            LOG_EVERY_N(WARNING, 50) << "IMU timestamp continuity recovered on the existing odometry origin";
+            LOG_EVERY_N(WARNING, 50) << "IMU timestamp continuity recovered on the existing odometry origin"
+                                     << " [IMU_TIME_RECOVERY]" << diagnostic_fields()
+                                     << " action=RECOVERED outlier_type=" << isolated_imu.Type()
+                                     << std::fixed << std::setprecision(9) << " outlier_stamp=" << isolated_imu.raw_stamp;
         }
         if (imu->quality_.degraded)
         {
@@ -813,7 +871,7 @@ int main(int argc, char **argv)
     timestamp_recovery_timer = node->create_wall_timer(timestamp_recovery_wait, [&] {
         if (timestamp_recovery_deadline && Startup::Clock::now() >= *timestamp_recovery_deadline)
         {
-            expire_timestamp_recovery();
+            expire_timestamp_recovery(std::nullopt);
         }
     }, imu_callback_group);
     timestamp_recovery_timer->cancel();

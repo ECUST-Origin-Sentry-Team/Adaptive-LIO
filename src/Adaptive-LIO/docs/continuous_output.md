@@ -26,6 +26,8 @@ After startup, the input gate can discard one timestamp outlier while waiting up
 
 ## Tracing and evaluation
 
+Terminal IMU diagnostics report startup window reset, sample isolation, hard fault and recovery events. `last_raw_stamp` is the previous IMU callback's message stamp before quality filtering. `last_accepted_stamp` is the quality gate watermark before processing the current sample. `raw_dt_ms` and `accepted_dt_ms` are relative to those stamps, and `receive_dt_ms` measures time between callbacks on the monotonic clock. `consecutive_drops` counts consecutive samples rejected by the quality gate. Initial samples held back by the startup stability window are excluded. A recovery event retains the preceding drop count. The timeout record reports the original outlier and the last raw stamp seen by the callback.
+
 `ADAPTIVE_LIO_OUTPUT_TRACE=/absolute/file.txt` enables buffered diagnostic trace. Columns: event, sensor_stamp, extra, steady_clock_seconds.
 
 - C: IMU callback entry; I: processed IMU enqueue (extra queue length)
