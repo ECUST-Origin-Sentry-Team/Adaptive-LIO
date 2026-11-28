@@ -22,9 +22,12 @@ common:
   fusion_prediction_limit_s: 0.5   # 超过该时长无新 LiDAR 修正时标记为 DEGRADED
   fusion_tf_stale_limit_s: 1.0     # 超过该时长停止发布动态 odom->aft_mapped TF，防止导航使用发散位姿
   fusion_fault_stale_limit_s: 3.0  # 超过该时长无新 LiDAR 修正时触发 FAULT 并退出重启（<=0 禁用）
+  imu_qos_reliability: reliable    # reliable 或 best_effort，需与 IMU 发布端 QoS 匹配
+  imu_qos_depth: 2000              # 有界队列深度（200Hz 约 10s 缓冲），避免 KeepAll 内存无上限
 
 mapping:
   extrinsic_est_en: true
+  # Verify MID360 IMU-to-LiDAR translation offset if livox_ros_driver2 does not pre-compensate it.
   extrinsic_T: [0, 0, 0]
   extrinsic_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 

@@ -611,24 +611,27 @@ namespace zjloc
                }
           }
 
-          zjloc::common::Timer::Evaluate([&]()
-                                         {
-               std::string laser_topic = "velocity";
-               SE3 pred_pose = eskf_.GetNominalSE3();
-               Eigen::Vector3d vel_world = eskf_.GetNominalVel();
-               Eigen::Vector3d vel_base = pred_pose.rotationMatrix().inverse()*vel_world;
-               pub_data_to_ros(laser_topic, vel_base.x(), 0);
-               if(index_frame%8==0)
-               {
-                    laser_topic = "dist";
-                    static Eigen::Vector3d last_t = Eigen::Vector3d::Zero();
-                    Eigen::Vector3d t = pred_pose.translation();
-                    static double dist = 0;
-                    dist += (t - last_t).norm();
-                    last_t = t;
-                    pub_data_to_ros(laser_topic, dist, 0);
-               } },
-                                         "pub scalar data");
+          if (pub_data_to_ros)
+          {
+               zjloc::common::Timer::Evaluate([&]()
+                                              {
+                    std::string laser_topic = "velocity";
+                    SE3 pred_pose = eskf_.GetNominalSE3();
+                    Eigen::Vector3d vel_world = eskf_.GetNominalVel();
+                    Eigen::Vector3d vel_base = pred_pose.rotationMatrix().inverse()*vel_world;
+                    pub_data_to_ros(laser_topic, vel_base.x(), 0);
+                    if(index_frame%8==0)
+                    {
+                         laser_topic = "dist";
+                         static Eigen::Vector3d last_t = Eigen::Vector3d::Zero();
+                         Eigen::Vector3d t = pred_pose.translation();
+                         static double dist = 0;
+                         dist += (t - last_t).norm();
+                         last_t = t;
+                         pub_data_to_ros(laser_topic, dist, 0);
+                    } },
+                                              "pub scalar data");
+          }
 
           index_frame++;
           p_frame->release();
@@ -749,6 +752,12 @@ namespace zjloc
      Neighborhood lidarodom_m::computeNeighborhoodDistribution(const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> &points)
      {
           Neighborhood neighborhood;
+          if (points.empty())
+          {
+               neighborhood.a2D = 0.0;
+               neighborhood.normal = Eigen::Vector3d::UnitZ();
+               return neighborhood;
+          }
           // Compute the normals
           Eigen::Vector3d barycenter(Eigen::Vector3d(0, 0, 0));
           for (auto &point : points)
@@ -772,17 +781,36 @@ namespace zjloc
           covariance_Matrix(2, 1) = covariance_Matrix(1, 2);
           neighborhood.covariance = covariance_Matrix;
           Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(covariance_Matrix);
-          Eigen::Vector3d normal(es.eigenvectors().col(0).normalized());
-          neighborhood.normal = normal;
+          if (es.info() != Eigen::Success)
+          {
+               neighborhood.a2D = 0.0;
+               neighborhood.normal = Eigen::Vector3d::UnitZ();
+               return neighborhood;
+          }
 
           double sigma_1 = sqrt(std::abs(es.eigenvalues()[2]));
           double sigma_2 = sqrt(std::abs(es.eigenvalues()[1]));
           double sigma_3 = sqrt(std::abs(es.eigenvalues()[0]));
-          neighborhood.a2D = (sigma_2 - sigma_3) / sigma_1;
-
-          if (neighborhood.a2D != neighborhood.a2D)
+          if (!std::isfinite(sigma_1) || !std::isfinite(sigma_2) || !std::isfinite(sigma_3) || sigma_1 < 1e-12)
           {
-               throw std::runtime_error("error");
+               // Degenerate (coincident) neighborhood: return zero planarity so caller skips this point.
+               neighborhood.a2D = 0.0;
+               neighborhood.normal = Eigen::Vector3d::UnitZ();
+               return neighborhood;
+          }
+
+          Eigen::Vector3d normal = es.eigenvectors().col(0);
+          if (!normal.allFinite() || normal.norm() < 1e-12)
+          {
+               neighborhood.a2D = 0.0;
+               neighborhood.normal = Eigen::Vector3d::UnitZ();
+               return neighborhood;
+          }
+          neighborhood.normal = normal.normalized();
+          neighborhood.a2D = (sigma_2 - sigma_3) / sigma_1;
+          if (!std::isfinite(neighborhood.a2D))
+          {
+               neighborhood.a2D = 0.0;
           }
 
           return neighborhood;

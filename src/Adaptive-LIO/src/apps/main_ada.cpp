@@ -777,8 +777,39 @@ int main(int argc, char **argv)
     auto imu_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive,false);
     rclcpp::SubscriptionOptions imu_sub_options;
     imu_sub_options.callback_group = imu_callback_group;
+    size_t imu_qos_depth = 2000;
+    std::string imu_qos_reliability = "reliable";
+    if (yaml_cfg["common"])
+    {
+        const auto common = yaml_cfg["common"];
+        if (common["imu_qos_depth"])
+        {
+            imu_qos_depth = common["imu_qos_depth"].as<size_t>();
+        }
+        if (common["imu_qos_reliability"])
+        {
+            imu_qos_reliability = common["imu_qos_reliability"].as<std::string>();
+        }
+    }
+    if (imu_qos_depth < 1)
+    {
+        throw std::runtime_error("common.imu_qos_depth must be >= 1");
+    }
+    rclcpp::QoS imu_qos(rclcpp::KeepLast(imu_qos_depth));
+    if (imu_qos_reliability == "best_effort")
+    {
+        imu_qos.best_effort();
+    }
+    else if (imu_qos_reliability == "reliable")
+    {
+        imu_qos.reliable();
+    }
+    else
+    {
+        throw std::runtime_error("common.imu_qos_reliability must be 'reliable' or 'best_effort'");
+    }
     auto sub_imu_ori = node->create_subscription<sensor_msgs::msg::Imu>(
-        imu_topic,rclcpp::QoS(rclcpp::KeepAll()).reliable(),imuHandler,imu_sub_options);
+        imu_topic, imu_qos, imuHandler, imu_sub_options);
 
     std::thread measurement_process([] {
         try { lio->run(); }

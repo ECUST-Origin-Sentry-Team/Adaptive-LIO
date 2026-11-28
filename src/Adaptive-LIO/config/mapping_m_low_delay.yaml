@@ -16,15 +16,18 @@ common:
   # Fusion frame alignment
   # Assume IMU frame == aft_mapped frame.
   # Relative transform aft_mapped -> base_link: [x, y, z, roll, pitch, yaw] (m, rad)
-  fusion_aft_to_base_xyzrpy: [0.0, 0.257, -0.236, 0, 0, 3.1415]
+  fusion_aft_to_base_xyzrpy: [0.0, 0.257, -0.236, 0, 0, 3.141592653589793]
   fusion_base_link_frame: base_link
   fusion_max_path_poses: 300       # 限制 odometry_path 长度，避免路径消息无限增大拖慢发布链路
   fusion_prediction_limit_s: 0.5   # 超过该时长无新 LiDAR 修正时标记为 DEGRADED
   fusion_tf_stale_limit_s: 1.0     # 超过该时长停止发布动态 odom->aft_mapped TF，防止导航使用发散位姿
   fusion_fault_stale_limit_s: 3.0  # 超过该时长无新 LiDAR 修正时触发 FAULT 并退出重启（<=0 禁用）
+  imu_qos_reliability: reliable    # reliable 或 best_effort，需与 IMU 发布端 QoS 匹配
+  imu_qos_depth: 2000              # 有界队列深度（200Hz 约 10s 缓冲），避免 KeepAll 内存无上限
 
 mapping:
   extrinsic_est_en: true
+  # Verify MID360 IMU-to-LiDAR translation offset if livox_ros_driver2 does not pre-compensate it.
   extrinsic_T: [0, 0, 0]
   extrinsic_R: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
