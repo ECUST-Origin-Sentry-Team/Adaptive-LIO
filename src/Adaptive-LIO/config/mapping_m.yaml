@@ -9,14 +9,14 @@ preprocess:
 common:
   # imu_topic: /livox/imu #/imu_raw   /gps/gtimu
   # lid_topic: /livox/lidar #/points_raw  /rslidar_points /velodyne_points
-  imu_topic: /livox/imu_192_168_1_163 #/imu_raw   /gps/gtimu
-  lid_topic: /livox/lidar_192_168_1_163 #/points_raw  /rslidar_points /velodyne_points
-  # aux_lidar_topic: /livox/lidar_192_168_1_160 # 副雷达暂不接入；当前仅使用 163 点云和 IMU
+  imu_topic: /livox/imu_192_168_1_173 #/imu_raw   /gps/gtimu
+  lid_topic: /livox/lidar_192_168_1_173 #/points_raw  /rslidar_points /velodyne_points
+  aux_lidar_topic: /livox/lidar_192_168_1_160 # 副雷达暂不接入；当前仅使用 163 点云和 IMU
   gnorm: 9.805 # Livox IMU reports acceleration in g; convert to m/s^2 before ESKF integration
   # Fusion frame alignment
   # Assume IMU frame == aft_mapped frame.
   # Relative transform aft_mapped -> base_link: [x, y, z, roll, pitch, yaw] (m, rad)
-  fusion_aft_to_base_xyzrpy: [0.0, 0.257, -0.236, 0, 0, 3.1415]
+  fusion_aft_to_base_xyzrpy: [0.00292, -0.18463, -0.22094, 0, 0, 0]
   fusion_base_link_frame: base_link
   fusion_max_path_poses: 300       # 限制 odometry_path 长度，避免路径消息无限增大拖慢发布链路
 
@@ -36,8 +36,8 @@ aux_lidar:
   min_points_per_measurement: 1000
   time_offset: 0.0       # corrected_aux_time = raw_aux_time + time_offset, seconds
   sync_margin: 0.01      # only for finding overlapping aux packets; residual points use true main window
-  extrinsic_xyz: [0.005470, -0.025557, 0.005081]       # p_main = R_main_aux * p_aux + t_main_aux
-  extrinsic_rpy_deg: [1.601, 0.189, 0.799]   # residual correction between current published topics
+  extrinsic_xyz: [0.0069221555, 0.0377462450, 0.0100252707]       # p_main = R_main_aux * p_aux + t_main_aux
+  extrinsic_rpy_deg: [-0.1115011650, -0.0249020116, 0.6677653321]   # residual correction between current published topics
 
 odometry:
   lidar_covariance_mode: fixed # adaptive is uncalibrated; requires independent replay acceptance
@@ -103,7 +103,7 @@ mapping_module:
   enable_mapping: false # false 时直接关闭 Scan Context 回调与后台 worker
   keyframe_dist_thresh: 1.0
   keyframe_angle_thresh: 0.8
-  map_save_path: "./Base_LiDAR_Frames.pcd"
+  map_save_path: "./2026_11_26.pcd"
   auto_save_interval: 20.0 # meters
   
   scantext:
