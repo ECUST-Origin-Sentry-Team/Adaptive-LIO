@@ -19,6 +19,9 @@ common:
   fusion_aft_to_base_xyzrpy: [0.00292, -0.18463, -0.22094, 0, 0, 0]
   fusion_base_link_frame: base_link
   fusion_max_path_poses: 300       # 限制 odometry_path 长度，避免路径消息无限增大拖慢发布链路
+  fusion_prediction_limit_s: 0.5   # 超过该时长无新 LiDAR 修正时标记为 DEGRADED
+  fusion_tf_stale_limit_s: 1.0     # 超过该时长停止发布动态 odom->aft_mapped TF，防止导航使用发散位姿
+  fusion_fault_stale_limit_s: 3.0  # 超过该时长无新 LiDAR 修正时触发 FAULT 并退出重启（<=0 禁用）
 
 mapping:
   extrinsic_est_en: true
@@ -44,6 +47,8 @@ odometry:
   diagnostic_stride: 10 # accepted frames; seed/rejection always reported
   match_max_translation: 2.0 # m, same-time innovation hard bound (engineering, not calibrated)
   match_max_rotation: 1.0 # rad, same-time innovation hard bound; < pi
+  max_consecutive_rejections: 20 # consecutive rejected LiDAR frames before triggering lock-loss FAULT (0 disables)
+  max_uncorrected_seconds: 3.0 # max sensor seconds without accepted LiDAR correction before FAULT (0 disables)
   geometry:
     reference_length_m: 1.0
     variance_floor: 0.01 # normalized z variance; p=l_ref*z_p, angle=z_angle

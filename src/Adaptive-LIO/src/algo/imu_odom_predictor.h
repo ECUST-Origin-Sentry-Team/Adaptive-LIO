@@ -117,11 +117,12 @@ public:
             }
         }
     }
-    bool Publishable() {
-        if (faulted_ || !initialized_ || history_.empty()) return false;
-        // Compatibility counter: stale publication checks, NOT rejected output.
-        if (CorrectionStale()) ++counters.timeout;
-        return true;
+    bool Publishable() const {
+        return !faulted_ && initialized_ && !history_.empty();
+    }
+    void RecordStaleCheck() {
+        // Explicit counter for stale publication attempts; keeps Publishable() side-effect free.
+        if (Publishable() && CorrectionStale()) ++counters.timeout;
     }
     double CorrectionAge() const {
         return initialized_ && !faulted_ ?

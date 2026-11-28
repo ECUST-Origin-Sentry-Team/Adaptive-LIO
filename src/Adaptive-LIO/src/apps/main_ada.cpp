@@ -437,6 +437,22 @@ int main(int argc, char **argv)
         {
             imu_odom_output->SetMaxPathPoses(common["fusion_max_path_poses"].as<size_t>());
         }
+        if (common["fusion_history_seconds"])
+        {
+            imu_odom_output->SetHistorySeconds(common["fusion_history_seconds"].as<double>());
+        }
+        if (common["fusion_prediction_limit_s"])
+        {
+            imu_odom_output->SetPredictionLimit(common["fusion_prediction_limit_s"].as<double>());
+        }
+        if (common["fusion_tf_stale_limit_s"])
+        {
+            imu_odom_output->SetTfStaleLimit(common["fusion_tf_stale_limit_s"].as<double>());
+        }
+        if (common["fusion_fault_stale_limit_s"])
+        {
+            imu_odom_output->SetFaultStaleLimit(common["fusion_fault_stale_limit_s"].as<double>());
+        }
     }
 
     struct FaultSupervisor

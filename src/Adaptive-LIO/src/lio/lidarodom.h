@@ -38,6 +38,8 @@ namespace zjloc
           GeometryOptions geometry;
           double match_max_translation=2.0; // metres, hard same-time innovation limit
           double match_max_rotation=1.0; // radians, hard same-time innovation limit
+          int max_consecutive_rejections=20; // <=0 disables consecutive-rejection fault
+          double max_uncorrected_seconds=3.0; // <=0 disables uncorrected-age fault
           int diagnostic_stride=10;
           double surf_res;
           bool log_print;
@@ -224,6 +226,7 @@ namespace zjloc
           std::function<void()> fault_callback_;
           uint64_t state_sequence_=0;
           double last_accepted_lidar_stamp_=0;
+          int consecutive_rejections_=0;
           Vec3d gyro_measurement_variance_=Vec3d::Constant(1e-5);
           MatchQuality match_quality_;
           LidarGeometryQuality geometry_quality_;

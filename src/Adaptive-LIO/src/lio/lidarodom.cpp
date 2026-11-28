@@ -128,6 +128,8 @@ namespace zjloc
                 OPTION_CLAUSE(odometry_node, options_, lidar_covariance_mode, std::string);
                 OPTION_CLAUSE(odometry_node, options_, match_max_translation, double);
                 OPTION_CLAUSE(odometry_node, options_, match_max_rotation, double);
+                OPTION_CLAUSE(odometry_node, options_, max_consecutive_rejections, int);
+                OPTION_CLAUSE(odometry_node, options_, max_uncorrected_seconds, double);
                 OPTION_CLAUSE(odometry_node, options_, diagnostic_stride, int);
                 auto geometry=odometry_node["geometry"];
                 if(geometry) {
@@ -140,6 +142,7 @@ namespace zjloc
                 if ((options_.lidar_covariance_mode!="fixed" && options_.lidar_covariance_mode!="adaptive") ||
                     !options_.geometry.Valid() || !std::isfinite(options_.match_max_translation) || options_.match_max_translation<=0 ||
                     !std::isfinite(options_.match_max_rotation) || options_.match_max_rotation<=0 || options_.match_max_rotation>=M_PI ||
+                    options_.max_consecutive_rejections<0 || !std::isfinite(options_.max_uncorrected_seconds) || options_.max_uncorrected_seconds<0 ||
                     options_.diagnostic_stride<1 || options_.min_num_residuals<1 || options_.max_num_residuals<options_.min_num_residuals || options_.max_num_residuals>100000 ||
                     options_.max_num_iteration<1 || options_.min_number_neighbors<3 || options_.num_closest_neighbors<1 ||
                     options_.num_closest_neighbors>options_.min_number_neighbors ||
@@ -532,8 +535,11 @@ namespace zjloc
           *p_frame->p_state=*current_state;
           if (p_frame_aux_publish_only) *p_frame_aux_publish_only->p_state=*current_state;
           if(accepted) {
+               consecutive_rejections_ = 0;
                last_accepted_lidar_stamp_=meas.lidar_end_time_;
                RegisterCommittedPoints(posterior.nav.GetSE3(),p_frame->point_surf);
+          } else {
+               ++consecutive_rejections_;
           }
           const double candidate_posterior_dp=(candidate.translation()-posterior.nav.p_).norm();
           const double candidate_posterior_dr=(posterior.nav.R_.inverse()*candidate.so3()).log().norm();
@@ -566,6 +572,22 @@ namespace zjloc
                zjloc::common::Timer::Evaluate([&]() {
                     poseEstimation(p_frame,p_frame_aux_publish_only);
                }, "poseEstimate");
+          } else {
+               const double uncorrected_age = meas.lidar_end_time_ - last_accepted_lidar_stamp_;
+               const bool too_many_rejections =
+                   options_.max_consecutive_rejections > 0 &&
+                   consecutive_rejections_ >= options_.max_consecutive_rejections;
+               const bool uncorrected_too_long =
+                   options_.max_uncorrected_seconds > 0.0 &&
+                   uncorrected_age > options_.max_uncorrected_seconds;
+               if (too_many_rejections || uncorrected_too_long) {
+                    LOG(ERROR) << std::setprecision(16)
+                               << "LIO lock lost; triggering fault. consecutive_rejections="
+                               << consecutive_rejections_
+                               << " uncorrected_s=" << uncorrected_age
+                               << " reason=" << reason;
+                    Fail();
+               }
           }
 
           zjloc::common::Timer::Evaluate([&]()

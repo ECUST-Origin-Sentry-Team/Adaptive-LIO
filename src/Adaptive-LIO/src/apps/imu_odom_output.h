@@ -37,6 +37,10 @@ public:
     }
     void SetBaseLinkFrame(const std::string& frame){base_=frame;}
     void SetMaxPathPoses(size_t count){max_path_=count;}
+    void SetHistorySeconds(double seconds){if(std::isfinite(seconds) && seconds>0.0)history_seconds_=seconds;}
+    void SetPredictionLimit(double seconds){if(std::isfinite(seconds) && seconds>0.0)prediction_limit_s_=seconds;}
+    void SetTfStaleLimit(double seconds){if(std::isfinite(seconds) && seconds>=0.0)tf_stale_limit_s_=seconds;}
+    void SetFaultStaleLimit(double seconds){if(std::isfinite(seconds) && seconds>=0.0)fault_stale_limit_s_=seconds;}
     void SetStatusPublisher(const rclcpp::Publisher<std_msgs::msg::String>::SharedPtr& pub){status_pub_=pub;}
     // Trace is opt-in, buffered, and flushed when the worker is stopped. The
     // steady clock separates sensor coverage from scheduling/transport latency.
@@ -91,11 +95,13 @@ private:
             (input_stale || predictor->Degraded()?"DEGRADED":"FRESH");
         if(!force && state==last_health_ && now-last_status_<std::chrono::milliseconds(100))return;
         const double age=predictor?predictor->CorrectionAge():std::numeric_limits<double>::infinity();
+        const bool tf_suppressed=valid && tf_stale_limit_s_>0.0 && age>tf_stale_limit_s_;
         std::ostringstream json;json<<std::setprecision(17)
             <<"{\"state\":\""<<state<<"\",\"stamp\":"<<last_stamp_
             <<",\"correction_age_s\":";
         if(std::isfinite(age))json<<age;else json<<"null";
         json<<",\"input_stale\":"<<(input_stale?"true":"false")
+            <<",\"tf_suppressed\":"<<(tf_suppressed?"true":"false")
             <<",\"history_miss\":"<<(predictor?predictor->counters.history_miss:0)
             <<",\"last_publish_sensor_interval_s\":"<<last_sensor_interval_<<"}";
         std_msgs::msg::String msg;msg.data=json.str();
@@ -106,7 +112,7 @@ private:
         last_status_=now;last_health_=state;
     }
     void Run(){
-        zjloc::ImuOdomPredictor predictor;
+        zjloc::ImuOdomPredictor predictor(history_seconds_, prediction_limit_s_);
         double last_published=-std::numeric_limits<double>::infinity(),last_path=last_published;
         auto last_log=std::chrono::steady_clock::now();
         last_input_=last_log;
@@ -124,6 +130,9 @@ private:
             // Downsample by real sensor time; never restamp or interpolate an
             // absent IMU sample. Check every sample, including catch-up bursts.
             if(stamp<=last_published || stamp-last_published<.02-1e-6)return;
+            predictor.RecordStaleCheck();
+            const double correction_age=predictor.CorrectionAge();
+            const bool tf_suppressed=tf_stale_limit_s_>0.0 && correction_age>tf_stale_limit_s_;
             const auto projected=zjloc::ProjectOdometry(state,predictor.AngularVelocity(),predictor.GyroVariance());
             nav_msgs::msg::Odometry odom;
             odom.header.stamp=get_ros_time(stamp);odom.header.frame_id=world_;odom.child_frame_id=child_;
@@ -137,17 +146,26 @@ private:
                 odom.pose.covariance[r*6+c]=projected.pose_cov(r,c);
                 odom.twist.covariance[r*6+c]=projected.twist_cov(r,c);
             }
-            Trace('P',stamp,predictor.CorrectionAge());
+            Trace('P',stamp,correction_age);
             odom_pub_->publish(odom);
-            Trace('D',stamp,predictor.CorrectionAge());
-            geometry_msgs::msg::TransformStamped tf;
-            tf.header=odom.header;tf.child_frame_id=child_;tf.transform.translation.x=pos.x();
-            tf.transform.translation.y=pos.y();tf.transform.translation.z=pos.z();tf.transform.rotation=odom.pose.pose.orientation;
+            Trace('D',stamp,correction_age);
             geometry_msgs::msg::TransformStamped fixed;
             fixed.header=odom.header;fixed.header.frame_id=child_;fixed.child_frame_id=base_;
             fixed.transform.translation.x=t_.x();fixed.transform.translation.y=t_.y();fixed.transform.translation.z=t_.z();
             fixed.transform.rotation.x=q_.x();fixed.transform.rotation.y=q_.y();fixed.transform.rotation.z=q_.z();fixed.transform.rotation.w=q_.w();
-            if(tf_)tf_->sendTransform(std::vector<geometry_msgs::msg::TransformStamped>{tf,fixed});
+            if(tf_){
+                if(!tf_suppressed){
+                    geometry_msgs::msg::TransformStamped tf;
+                    tf.header=odom.header;tf.child_frame_id=child_;tf.transform.translation.x=pos.x();
+                    tf.transform.translation.y=pos.y();tf.transform.translation.z=pos.z();tf.transform.rotation=odom.pose.pose.orientation;
+                    tf_->sendTransform(std::vector<geometry_msgs::msg::TransformStamped>{tf,fixed});
+                } else {
+                    LOG_EVERY_N(WARNING,50)<<"Suppressing dynamic TF ("<<world_<<"->"<<child_
+                        <<") due to stale LIO correction age="<<correction_age
+                        <<"s (limit="<<tf_stale_limit_s_<<"s)";
+                    tf_->sendTransform(fixed);
+                }
+            }
             last_sensor_interval_=std::isfinite(last_published)?stamp-last_published:0.;
             last_published=stamp; last_stamp_=stamp;
             if(max_path_ && path_pub_->get_subscription_count()>0 && stamp-last_path>=.1){
@@ -177,10 +195,16 @@ private:
                 if(faulted_)break;
                 predictor.Append(imu);advance();
                 if(predictor.Faulted()){Fail();break;}
+                if(fault_stale_limit_s_>0.0 && predictor.Publishable() &&
+                   predictor.CorrectionAge()>fault_stale_limit_s_){
+                    LOG(ERROR)<<"Output predictor correction age "<<predictor.CorrectionAge()
+                        <<"s exceeded hard fault limit "<<fault_stale_limit_s_<<"s";
+                    predictor.Fail();Fail();break;
+                }
                 publish_prediction();
             }
             if(predictor.Faulted())Fail();
-            ReportStatus(&predictor);
+            ReportStatus(&predictor, faulted_.load());
             if(faulted_)break;
             const auto now=std::chrono::steady_clock::now();
             if(now-last_log>std::chrono::seconds(5)){
@@ -205,6 +229,8 @@ private:
     std::string world_,child_,base_="base_link";
     Vec3d t_=Vec3d::Zero();Eigen::Quaterniond q_=Eigen::Quaterniond::Identity();
     nav_msgs::msg::Path path_;size_t max_path_=300;
+    double history_seconds_=2.0, prediction_limit_s_=0.5;
+    double tf_stale_limit_s_=1.0, fault_stale_limit_s_=0.0;
     std::mutex mutex_;std::condition_variable cv_;std::thread worker_;
     std::deque<zjloc::IMU> imu_queue_;std::optional<zjloc::LioStateUpdate> pending_;
     std::function<void()> fault_callback_;
