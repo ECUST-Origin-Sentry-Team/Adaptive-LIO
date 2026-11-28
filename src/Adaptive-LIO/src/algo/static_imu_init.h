@@ -31,8 +31,10 @@ namespace zjloc
             double init_time_seconds_ = 1.0;            // 静止时间
             int init_imu_queue_max_size_ = 2000;        // 初始化IMU队列最大长度
             int static_odom_pulse_ = 5;                 // 静止时轮速计输出噪声
-            double max_static_gyro_var = 0.5;           // 静态下陀螺测量方差
-            double max_static_acce_var = 0.6;           // 静态下加计测量方差/0.06
+            double max_static_gyro_var = 1e-3;          // 静态下陀螺测量方差范数上限 (rad/s)^2
+            double max_static_acce_var = 0.05;          // 静态下加计测量方差范数上限 (m/s^2)^2
+            double max_static_gyro_mean = 0.15;         // 静态下陀螺均值模长上限 (rad/s)，过滤匀速旋转
+            double max_static_acce_norm_err = 1.0;      // 静态下加计均值模长与重力的允许偏差 (m/s^2)
             double gravity_norm_ = 9.81;                // 重力大小
             bool use_speed_for_static_checking_ = true; // 是否使用odom来判断车辆静止（部分数据集没有odom选项）
         };
@@ -46,12 +48,13 @@ namespace zjloc
         /// 判定初始化是否成功
         bool InitSuccess() const { return init_success_; }
 
-        /// 获取各Cov, bias, gravity
+        /// 获取各Cov, bias, gravity, 初始水平对齐旋转
         Vec3d GetCovGyro() const { return cov_gyro_; }
         Vec3d GetCovAcce() const { return cov_acce_; }
         Vec3d GetInitBg() const { return init_bg_; }
         Vec3d GetInitBa() const { return init_ba_; }
         Vec3d GetGravity() const { return gravity_; }
+        SO3 GetInitR() const { return init_R_; }
         Vec3d GetMeanAcc() const { return mean_acc_; }
 
     private:
@@ -64,8 +67,9 @@ namespace zjloc
         Vec3d cov_acce_ = Vec3d::Zero(); // 加计测量噪声协方差（初始化时评估）
         Vec3d init_bg_ = Vec3d::Zero();  // 陀螺初始零偏
         Vec3d init_ba_ = Vec3d::Zero();  // 加计初始零偏
-        Vec3d gravity_ = Vec3d::Zero();  // 重力
-        Vec3d mean_acc_ = Vec3d::Zero(); //  加速度均值，用来初始化world系
+        Vec3d gravity_ = Vec3d::Zero();  // 世界系重力 (0, 0, -gravity_norm)
+        SO3 init_R_;                     // 初始 IMU->World 水平对齐姿态（零偏航，对齐重力）
+        Vec3d mean_acc_ = Vec3d::Zero(); // 加速度均值，用来初始化world系
         bool is_static_ = false;         // 标志车辆是否静止
         std::deque<IMU> init_imu_deque_; // 初始化用的数据
         double current_time_ = 0.0;      // 当前时间

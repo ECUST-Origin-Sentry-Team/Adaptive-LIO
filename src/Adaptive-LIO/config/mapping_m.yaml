@@ -124,6 +124,15 @@ mapping_module:
     cart_x_max: 100.0
     cart_y_max: 40.0
 
+# Static IMU initialization (world frame is gravity-aligned at startup)
+imu_init:
+  init_time_seconds: 1.0
+  max_static_gyro_var: 0.001 # (rad/s)^2 norm upper bound
+  max_static_acce_var: 0.05  # (m/s^2)^2 norm upper bound
+  max_static_gyro_mean: 0.15 # rad/s, rejects rotation during init
+  max_static_acce_norm_err: 1.0 # m/s^2, rejects linear acceleration during init
+  gravity_norm: 9.81
+
 # SI limits must come from actual sensor configuration. 0 disables that axis detector.
 imu_quality:
   gyro_limit_rad_s: [0.0, 0.0, 0.0]

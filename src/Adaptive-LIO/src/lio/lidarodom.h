@@ -238,6 +238,7 @@ namespace zjloc
           bool prediction_fault_=false;
           std::vector<NavStated> imu_states_; // ESKF预测期间的状态
           IMUPtr last_imu_ = nullptr;
+          double last_init_imu_stamp_ = -std::numeric_limits<double>::infinity();
 
           double delay_time_;
           Vec3d g_{0, 0, -9.8};

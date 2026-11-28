@@ -54,6 +54,7 @@ namespace zjloc
             /// 其他配置
             bool update_bias_gyro_ = true; // 是否更新陀螺bias
             bool update_bias_acce_ = true; // 是否更新加计bias
+            bool update_gravity_ = false;  // 默认固定重力向量，防止无模长约束的重力漂移
 
             double MaxImuGap() const { return max_imu_gap_ > 0.0 ? max_imu_gap_ : 5.0 * imu_dt_; }
         };
@@ -118,14 +119,20 @@ namespace zjloc
          * @param gravity 重力
          */
         void SetInitialConditions(Options options, const VecT &init_bg, const VecT &init_ba,
-                                  const VecT &gravity = VecT(0, 0, -9.8))
+                                  const VecT &gravity = VecT(0, 0, -9.8),
+                                  const SO3 &init_R = SO3())
         {
             BuildNoise(options);
             options_ = options;
+            R_ = init_R;
             bg_ = init_bg;
             ba_ = init_ba;
             g_ = gravity;
             cov_ = Mat18T::Identity() * 1e-4;
+            if (!options_.update_gravity_)
+            {
+                cov_.template block<3, 3>(15, 15).setZero();
+            }
         }
 
         /// 使用IMU递推
@@ -185,7 +192,10 @@ namespace zjloc
                 ba_ += dx_.template block<3, 1>(12, 0);
             }
             // std::cout << "after v:" << v_.transpose() << ",ba: " << ba_.transpose() << std::endl;
-            g_ += dx_.template block<3, 1>(15, 0);
+            if (options_.update_gravity_)
+            {
+                g_ += dx_.template block<3, 1>(15, 0);
+            }
 
             ProjectCov();
             dx_.setZero();

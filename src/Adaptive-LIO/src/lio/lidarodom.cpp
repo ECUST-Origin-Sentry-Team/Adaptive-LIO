@@ -185,9 +185,24 @@ namespace zjloc
           config_yaml_ = config_yaml;
           StaticIMUInit::Options imu_init_options;
           imu_init_options.use_speed_for_static_checking_ = false; // 本节数据不需要轮速计
-          imu_init_ = StaticIMUInit(imu_init_options);
-
           auto yaml = YAML::LoadFile(config_yaml_);
+          if (yaml["imu_init"])
+          {
+               auto init_node = yaml["imu_init"];
+               if (init_node["init_time_seconds"])
+                    imu_init_options.init_time_seconds_ = init_node["init_time_seconds"].as<double>();
+               if (init_node["max_static_gyro_var"])
+                    imu_init_options.max_static_gyro_var = init_node["max_static_gyro_var"].as<double>();
+               if (init_node["max_static_acce_var"])
+                    imu_init_options.max_static_acce_var = init_node["max_static_acce_var"].as<double>();
+               if (init_node["max_static_gyro_mean"])
+                    imu_init_options.max_static_gyro_mean = init_node["max_static_gyro_mean"].as<double>();
+               if (init_node["max_static_acce_norm_err"])
+                    imu_init_options.max_static_acce_norm_err = init_node["max_static_acce_norm_err"].as<double>();
+               if (init_node["gravity_norm"])
+                    imu_init_options.gravity_norm_ = init_node["gravity_norm"].as<double>();
+          }
+          imu_init_ = StaticIMUInit(imu_init_options);
           delay_time_ = yaml["delay_time"].as<double>();
           if (!std::isfinite(delay_time_) || delay_time_<0) throw std::runtime_error("delay_time must be finite and nonnegative");
           if (yaml["odometry"]["match_max_innovation_score"])
@@ -1379,38 +1394,41 @@ namespace zjloc
 
      void lidarodom_m::TryInitIMU()
      {
-          static double last_init_stamp=-std::numeric_limits<double>::infinity();
-          for (auto imu : measures_.imu_)
+          for (const auto &imu : measures_.imu_)
           {
-               if(imu->timestamp_<=last_init_stamp || imu->quality_.degraded || imu->quality_.held_mask)continue;
-               last_init_stamp=imu->timestamp_;
+               if (!imu || imu->timestamp_ <= last_init_imu_stamp_ ||
+                   imu->quality_.degraded || imu->quality_.held_mask)
+                    continue;
+               last_init_imu_stamp_ = imu->timestamp_;
                imu_init_.AddIMU(*imu);
           }
 
           if (imu_init_.InitSuccess())
           {
-               // 读取初始零偏，设置ESKF
+               // Pick the last IMU at or before lidar_end_time_ (not the unconsumed right-bracket IMU
+               // after lidar_end_time_), and align ESKF initial time to lidar_end_time_ so the next
+               // frame's leading LiDAR points are fully covered during deskew.
+               IMUPtr last_in_window = nullptr;
+               for (const auto &imu : measures_.imu_)
+               {
+                    if (imu && imu->timestamp_ <= measures_.lidar_end_time_)
+                    {
+                         last_in_window = imu;
+                    }
+               }
+               if (!last_in_window)
+               {
+                    return;
+               }
+
                zjloc::ESKFD::Options options;
                options.max_imu_gap_ = options_.max_imu_gap_s;
-               // 噪声由初始化器估计
-               // options.gyro_var_ = sqrt(imu_init_.GetCovGyro()[0]);
-               // options.acce_var_ = sqrt(imu_init_.GetCovAcce()[0]);
-               // options.update_bias_acce_ = false;
-               // options.update_bias_gyro_ = false;
-               eskf_.SetInitialConditions(options, imu_init_.GetInitBg(), imu_init_.GetInitBa(), imu_init_.GetGravity());
-               if (!measures_.imu_.empty())
-               {
-                    const IMUPtr &last_init_imu = measures_.imu_.back();
-                    eskf_.SetInitialTime(last_init_imu->timestamp_);
-                    last_imu_ = last_init_imu;
-               }
-               else
-               {
-                    eskf_.SetInitialTime(measures_.lidar_end_time_);
-                    last_imu_ = nullptr;
-               }
-               gyro_measurement_variance_=imu_init_.GetCovGyro().cwiseMax(1e-12);
-               last_accepted_lidar_stamp_=eskf_.GetNominalState().timestamp_;
+               eskf_.SetInitialConditions(options, imu_init_.GetInitBg(), imu_init_.GetInitBa(),
+                                          imu_init_.GetGravity(), imu_init_.GetInitR());
+               eskf_.SetInitialTime(measures_.lidar_end_time_);
+               last_imu_ = last_in_window;
+               gyro_measurement_variance_ = imu_init_.GetCovGyro().cwiseMax(1e-12);
+               last_accepted_lidar_stamp_ = measures_.lidar_end_time_;
                imu_need_init_ = false;
 
                std::cout << ANSI_COLOR_GREEN_BOLD << "IMU初始化成功" << ANSI_COLOR_RESET << std::endl;
