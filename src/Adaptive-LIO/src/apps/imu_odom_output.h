@@ -3,6 +3,8 @@
 #include "algo/odom_projection.h"
 #include <condition_variable>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <thread>
 #include <mutex>
 #include <glog/logging.h>
@@ -16,8 +18,20 @@
 #include "nav_msgs/msg/path.hpp"
 #include <tf2_ros/transform_broadcaster.h>
 
-// Defined in main_ada.cpp; shared by cloud and odometry publishers.
-inline rclcpp::Time get_ros_time(double timestamp);
+// Shared sensor-time to rclcpp::Time conversion with nanosecond rollover protection
+// (preserves sub-nanosecond precision for Unix epoch double timestamps).
+inline rclcpp::Time get_ros_time(double timestamp) {
+    double sec = std::floor(timestamp);
+    int64_t nanosec = static_cast<int64_t>(std::llround((timestamp - sec) * 1e9));
+    if (nanosec >= 1000000000LL) {
+        sec += 1.0;
+        nanosec -= 1000000000LL;
+    } else if (nanosec < 0) {
+        sec -= 1.0;
+        nanosec += 1000000000LL;
+    }
+    return rclcpp::Time(static_cast<int32_t>(sec), static_cast<uint32_t>(nanosec));
+}
 
 // ROS adapter. Configuration is immutable after Start(); one worker owns the
 // predictor and is the ONLY /odom, path and dynamic TF publisher.

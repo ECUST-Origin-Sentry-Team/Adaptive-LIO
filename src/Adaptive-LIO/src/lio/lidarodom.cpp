@@ -11,6 +11,7 @@
 #include <ceres/rotation.h>
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 #include "common/math_utils.h"
 #include "common/cloudMap.hpp"
@@ -424,8 +425,186 @@ namespace zjloc
           }
      }
 
+     void lidarodom_m::PrepareAuxPoints(const MeasureGroup &meas,
+                                        std::vector<point3D> &const_surf,
+                                        std::vector<point3D> &const_surf_aux)
+     {
+          if (const_surf_aux.empty())
+          {
+               return;
+          }
+          const double frame_dt = std::max(1e-6, meas.lidar_end_time_ - meas.lidar_begin_time_);
+          for (auto &aux_point : const_surf_aux)
+          {
+               // Auxiliary extrinsic convention:
+               //   p_main = R_main_aux_ * p_aux + t_main_aux_
+               // Apply it in both modes. When bundle fusion is disabled, these
+               // transformed points are used by the /livox/scan publication path
+               // only and never enter optimization or the voxel map.
+               const Eigen::Vector3d p_main = R_main_aux_ * aux_point.raw_point + t_main_aux_;
+               aux_point.raw_point = p_main;
+               aux_point.point = p_main;
+               aux_point.lid = 1;
+
+               aux_point.relative_time = aux_point.timestamp - meas.lidar_begin_time_;
+               aux_point.timespan = frame_dt;
+               aux_point.alpha_time = std::clamp(aux_point.relative_time / frame_dt, 0.0, 1.0);
+          }
+
+          if (options_.enable_aux_bundle_fusion)
+          {
+               const_surf.reserve(const_surf.size() + const_surf_aux.size());
+               for (auto &aux_point : const_surf_aux)
+               {
+                    const_surf.emplace_back(std::move(aux_point));
+               }
+               std::vector<point3D>().swap(const_surf_aux);
+          }
+     }
+
+     lidarodom_m::RegistrationResult lidarodom_m::RunRegistrationAndGate(
+         cloudFrame *p_frame, const ESKFD::Snapshot &prior)
+     {
+          RegistrationResult reg;
+          reg.seed = voxel_map.empty();
+          reg.reason = reg.seed ? "seed_insufficient_support" : "solver_unusable";
+          reg.observation_covariance = Mat6d::Zero();
+          reg.observation_covariance.topLeftCorner<3, 3>() = Mat3d::Identity() * options_.fixed_position_variance;
+          reg.observation_covariance.bottomRightCorner<3, 3>() = Mat3d::Identity() * options_.fixed_rotation_variance;
+          reg.candidate = prior.nav.GetSE3();
+
+          match_quality_ = MatchQuality{};
+          geometry_quality_ = LidarGeometryQuality{};
+          sampling_coverage_ = SamplingCoverage{};
+
+          if (reg.seed)
+          {
+               reg.accepted = ESKFD::ValidSnapshot(prior) &&
+                              p_frame->point_surf.size() >= static_cast<size_t>(options_.min_num_residuals);
+               if (reg.accepted)
+               {
+                    reg.reason = "seed";
+               }
+               return reg;
+          }
+
+          bool optimized = false;
+          zjloc::common::Timer::Evaluate([&]() { optimized = optimize(p_frame); }, "optimize");
+          if (!optimized)
+          {
+               reg.reason = match_quality_.reason;
+               return reg;
+          }
+
+          reg.candidate = SafeSE3(p_frame->p_state->rotation, p_frame->p_state->translation);
+          if (options_.lidar_covariance_mode == "adaptive")
+          {
+               const Mat6d candidate_covariance = BuildAdaptiveCovariance(geometry_quality_, options_.geometry);
+               reg.observation_covariance = TransportCandidateCovariance(
+                   prior.nav.GetSE3(), reg.candidate, candidate_covariance);
+          }
+
+          reg.accepted = AcceptMatch(match_quality_, options_.min_num_residuals, prior, reg.candidate,
+                                     reg.observation_covariance, match_max_innovation_score_,
+                                     reg.innovation_score, &reg.reason,
+                                     options_.match_max_translation, options_.match_max_rotation);
+          if (reg.accepted)
+          {
+               zjloc::common::Timer::Evaluate([&]()
+                                              {
+                    reg.accepted = eskf_.ObserveSE3(reg.candidate, reg.observation_covariance);
+                    if (!reg.accepted)
+                    {
+                         reg.reason = "invalid_posterior";
+                    } },
+                                              "eskf_obs");
+          }
+          return reg;
+     }
+
+     void lidarodom_m::LogFrameDiagnostics(const MeasureGroup &meas,
+                                           const RegistrationResult &reg,
+                                           const ESKFD::Snapshot &posterior,
+                                           double match_ms) const
+     {
+          const double candidate_posterior_dp = (reg.candidate.translation() - posterior.nav.p_).norm();
+          const double candidate_posterior_dr = (posterior.nav.R_.inverse() * reg.candidate.so3()).log().norm();
+          if (index_frame % options_.diagnostic_stride == 0 || !reg.accepted || reg.seed)
+          {
+               LOG(INFO) << "lio_quality stamp=" << std::setprecision(16) << meas.lidar_end_time_
+                         << " accepted=" << reg.accepted << " seed=" << reg.seed
+                         << " support=" << match_quality_.residuals
+                         << " cost_before=" << match_quality_.initial_cost
+                         << " cost_after=" << match_quality_.final_cost
+                         << " reason=" << reg.reason
+                         << " geometry_rank=" << geometry_quality_.rank
+                         << " geometry_spectrum=" << geometry_quality_.eigenvalues.transpose()
+                         << " information_per_point=" << geometry_quality_.information_per_point
+                         << " candidate_count=" << sampling_coverage_.candidates
+                         << " kept=" << sampling_coverage_.retained
+                         << " normal_bins=" << sampling_coverage_.normal_bins
+                         << " spatial_bins=" << sampling_coverage_.spatial_bins
+                         << " normal_axis_counts=" << sampling_coverage_.dominant_normal_counts.transpose()
+                         << " R_mode=" << options_.lidar_covariance_mode
+                         << " R_spectrum=" << Eigen::SelfAdjointEigenSolver<Mat6d>(reg.observation_covariance).eigenvalues().transpose()
+                         << " innovation_score=" << reg.innovation_score
+                         << " match_ms=" << match_ms
+                         << " candidate_posterior_dp=" << candidate_posterior_dp
+                         << " candidate_posterior_dr=" << candidate_posterior_dr
+                         << " sequence=" << state_sequence_
+                         << " last_accepted=" << last_accepted_lidar_stamp_
+                         << " imu_degraded_total_s=" << (last_imu_ ? last_imu_->quality_.degraded_total_seconds : 0.0);
+          }
+          if (geometry_quality_.valid && geometry_quality_.rank < 6 && index_frame % options_.diagnostic_stride == 0)
+          {
+               LOG(INFO) << "lio_weak_subspace stamp=" << std::setprecision(16) << meas.lidar_end_time_
+                         << " l_ref_m=" << geometry_quality_.reference_length << " normalized_basis=\n"
+                         << geometry_quality_.directions.leftCols(6 - geometry_quality_.rank);
+          }
+     }
+
+     void lidarodom_m::PublishScalarDiagnostics()
+     {
+          if (!pub_data_to_ros)
+          {
+               return;
+          }
+          zjloc::common::Timer::Evaluate([&]()
+                                         {
+               std::string laser_topic = "velocity";
+               const SE3 pred_pose = eskf_.GetNominalSE3();
+               const Eigen::Vector3d vel_world = eskf_.GetNominalVel();
+               const Eigen::Vector3d vel_base = pred_pose.rotationMatrix().inverse() * vel_world;
+               pub_data_to_ros(laser_topic, vel_base.x(), 0);
+               if (index_frame % 8 == 0)
+               {
+                    laser_topic = "dist";
+                    const Eigen::Vector3d t = pred_pose.translation();
+                    if (has_last_dist_pos_)
+                    {
+                         cumulative_dist_ += (t - last_dist_pos_).norm();
+                    }
+                    last_dist_pos_ = t;
+                    has_last_dist_pos_ = true;
+                    pub_data_to_ros(laser_topic, cumulative_dist_, 0);
+               } },
+                                         "pub scalar data");
+     }
+
      void lidarodom_m::ProcessMeasurements(MeasureGroup &meas)
      {
+          struct CloudFrameDeleter
+          {
+               void operator()(cloudFrame *frame) const
+               {
+                    if (frame != nullptr)
+                    {
+                         frame->release();
+                         delete frame;
+                    }
+               }
+          };
+
           measures_.lidar_begin_time_ = meas.lidar_begin_time_;
           measures_.lidar_end_time_ = meas.lidar_end_time_;
           measures_.imu_ = meas.imu_;
@@ -438,19 +617,16 @@ namespace zjloc
                return;
           }
 
-          // std::cout << ANSI_DELETE_LAST_LINE;
           if (options_.log_print)
           {
                std::cout << ANSI_COLOR_GREEN << "============== process frame: "
                          << index_frame << ANSI_COLOR_RESET << std::endl;
           }
-          imu_states_.clear(); //   need clear here
+          imu_states_.clear();
 
-          // 利用IMU数据进行状态预测
+          // 1. Predict nominal/error state across frame via IMU.
           bool imu_prediction_valid = false;
-          zjloc::common::Timer::Evaluate([&]()
-                                         { imu_prediction_valid = Predict(); },
-                                         "predict");
+          zjloc::common::Timer::Evaluate([&]() { imu_prediction_valid = Predict(); }, "predict");
           if (!imu_prediction_valid)
           {
                // No state-clock jump across a missing interval. Fail closed;
@@ -458,150 +634,86 @@ namespace zjloc
                LOG(ERROR) << std::setprecision(18)
                           << "drop lidar frame because IMU prediction is incomplete [begin="
                           << meas.lidar_begin_time_ << ", end=" << meas.lidar_end_time_ << "]";
-               prediction_fault_=true;
+               prediction_fault_ = true;
                Fail();
                return;
           }
-          //
-          zjloc::common::Timer::Evaluate([&]()
-                                         { stateInitialization(); },
-                                         "state init");
 
+          zjloc::common::Timer::Evaluate([&]() { stateInitialization(); }, "state init");
+
+          // 2. Transform/merge auxiliary points and deskew frames.
           std::vector<point3D> const_surf = std::move(meas.lidar_);
           std::vector<point3D> const_surf_aux = std::move(meas.aux_lidar_);
+          PrepareAuxPoints(meas, const_surf, const_surf_aux);
 
-          cloudFrame *p_frame = nullptr;
-          cloudFrame *p_frame_aux_publish_only = nullptr;
-
-          if (!const_surf_aux.empty())
-          {
-               const double frame_dt = std::max(1e-6, meas.lidar_end_time_ - meas.lidar_begin_time_);
-               for (auto &aux_point : const_surf_aux)
-               {
-                    // Auxiliary extrinsic convention:
-                    //   p_main = R_main_aux_ * p_aux + t_main_aux_
-                    // Apply it in both modes. When bundle fusion is disabled, these
-                    // transformed points are used by the /livox/scan publication path
-                    // only and never enter optimization or the voxel map.
-                    const Eigen::Vector3d p_main = R_main_aux_ * aux_point.raw_point + t_main_aux_;
-                    aux_point.raw_point = p_main;
-                    aux_point.point = p_main;
-                    aux_point.lid = 1;
-
-                    aux_point.relative_time = aux_point.timestamp - meas.lidar_begin_time_;
-                    aux_point.timespan = frame_dt;
-                    aux_point.alpha_time = std::clamp(aux_point.relative_time / frame_dt, 0.0, 1.0);
-               }
-
-               if (options_.enable_aux_bundle_fusion)
-               {
-                    const_surf.reserve(const_surf.size() + const_surf_aux.size());
-                    for (auto &aux_point : const_surf_aux)
-                    {
-                         const_surf.emplace_back(std::move(aux_point));
-                    }
-                    std::vector<point3D>().swap(const_surf_aux);
-               }
-          }
-
+          std::unique_ptr<cloudFrame, CloudFrameDeleter> p_frame;
+          std::unique_ptr<cloudFrame, CloudFrameDeleter> p_frame_aux_publish_only;
           zjloc::common::Timer::Evaluate([&]()
-                                         { p_frame = buildFrame(const_surf, current_state,
-                                                                meas.lidar_begin_time_,
-                                                                meas.lidar_end_time_); },
+                                         { p_frame.reset(buildFrame(const_surf, current_state,
+                                                                    meas.lidar_begin_time_,
+                                                                    meas.lidar_end_time_)); },
                                          "build frame");
 
           if (!options_.enable_aux_bundle_fusion && !const_surf_aux.empty())
           {
                zjloc::common::Timer::Evaluate([&]()
-                                              { p_frame_aux_publish_only = buildFrame(const_surf_aux, current_state,
-                                                                                      meas.lidar_begin_time_,
-                                                                                      meas.lidar_end_time_); },
+                                              { p_frame_aux_publish_only.reset(buildFrame(const_surf_aux, current_state,
+                                                                                          meas.lidar_begin_time_,
+                                                                                          meas.lidar_end_time_)); },
                                               "build aux publish frame");
           }
 
-          // Match first, validate and correct, only then maintain map/products.
-          const auto prior=eskf_.ExportSnapshot();
-          const bool seed=voxel_map.empty();
-          match_quality_=MatchQuality{};
-          geometry_quality_=LidarGeometryQuality{};
-          sampling_coverage_=SamplingCoverage{};
-          const auto match_start=std::chrono::steady_clock::now();
-          bool accepted=false;
-          double innovation_score=0;
-          const char* reason=seed?"seed_insufficient_support":"solver_unusable";
-          Mat6d observation_covariance=Mat6d::Zero();
-          observation_covariance.topLeftCorner<3,3>()=Mat3d::Identity()*options_.fixed_position_variance;
-          observation_covariance.bottomRightCorner<3,3>()=Mat3d::Identity()*options_.fixed_rotation_variance;
-          SE3 candidate=prior.nav.GetSE3();
-          if(seed) {
-               accepted=ESKFD::ValidSnapshot(prior) && p_frame->point_surf.size()>=static_cast<size_t>(options_.min_num_residuals);
-          } else {
-               bool optimized = false;
-               zjloc::common::Timer::Evaluate([&]() { optimized = optimize(p_frame); }, "optimize");
-               if (optimized) {
-               candidate=SafeSE3(p_frame->p_state->rotation,p_frame->p_state->translation);
-               if (options_.lidar_covariance_mode=="adaptive") {
-                    const Mat6d candidate_covariance=BuildAdaptiveCovariance(geometry_quality_,options_.geometry);
-                    observation_covariance=TransportCandidateCovariance(prior.nav.GetSE3(),candidate,candidate_covariance);
-               }
-               accepted=AcceptMatch(match_quality_,options_.min_num_residuals,prior,candidate,
-                                    observation_covariance,match_max_innovation_score_,innovation_score,&reason,
-                                    options_.match_max_translation,options_.match_max_rotation);
-               if(accepted) {
-                    zjloc::common::Timer::Evaluate([&]() {
-                         accepted=eskf_.ObserveSE3(candidate,observation_covariance);
-                         if(!accepted)reason="invalid_posterior";
-                    }, "eskf_obs");
-               }
-               } else reason=match_quality_.reason;
+          // 3. Match, validate, and fuse observation into ESKF before touching map/products.
+          const auto prior = eskf_.ExportSnapshot();
+          const auto match_start = std::chrono::steady_clock::now();
+          const RegistrationResult reg = RunRegistrationAndGate(p_frame.get(), prior);
+
+          const auto posterior = eskf_.ExportSnapshot();
+          if (!ESKFD::ValidSnapshot(posterior))
+          {
+               Fail();
+               return;
           }
-          if(seed && accepted)reason="seed";
-          const auto posterior=eskf_.ExportSnapshot();
-          if (!ESKFD::ValidSnapshot(posterior)) { Fail(); p_frame->release(); delete p_frame;
-               if(p_frame_aux_publish_only){p_frame_aux_publish_only->release();delete p_frame_aux_publish_only;} return; }
-          // Every cache derives from the authoritative filter, including rejection and seed.
-          CommitFrameState(posterior.nav,*current_state);
-          *p_frame->p_state=*current_state;
-          if (p_frame_aux_publish_only) *p_frame_aux_publish_only->p_state=*current_state;
-          if(accepted) {
+
+          // 4. Commit authoritative filter state to frame caches and publish posterior snapshot.
+          CommitFrameState(posterior.nav, *current_state);
+          *p_frame->p_state = *current_state;
+          if (p_frame_aux_publish_only)
+          {
+               *p_frame_aux_publish_only->p_state = *current_state;
+          }
+          if (reg.accepted)
+          {
                consecutive_rejections_ = 0;
-               last_accepted_lidar_stamp_=meas.lidar_end_time_;
-               RegisterCommittedPoints(posterior.nav.GetSE3(),p_frame->point_surf);
-          } else {
+               last_accepted_lidar_stamp_ = meas.lidar_end_time_;
+               RegisterCommittedPoints(posterior.nav.GetSE3(), p_frame->point_surf);
+          }
+          else
+          {
                ++consecutive_rejections_;
           }
-          const double candidate_posterior_dp=(candidate.translation()-posterior.nav.p_).norm();
-          const double candidate_posterior_dr=(posterior.nav.R_.inverse()*candidate.so3()).log().norm();
+
           // Value snapshot leaves the LIO thread before expensive map/cloud work.
-          if(state_callback_)state_callback_({posterior,++state_sequence_,
-              last_accepted_lidar_stamp_,gyro_measurement_variance_});
-          const double match_ms=std::chrono::duration<double,std::milli>(
-              std::chrono::steady_clock::now()-match_start).count();
-          if(index_frame%options_.diagnostic_stride==0 || !accepted || seed) LOG(INFO)<<"lio_quality stamp="<<std::setprecision(16)<<meas.lidar_end_time_
-                   <<" accepted="<<accepted<<" seed="<<seed<<" support="<<match_quality_.residuals
-                   <<" cost_before="<<match_quality_.initial_cost<<" cost_after="<<match_quality_.final_cost
-                   <<" reason="<<reason<<" geometry_rank="<<geometry_quality_.rank
-                   <<" geometry_spectrum="<<geometry_quality_.eigenvalues.transpose()
-                   <<" information_per_point="<<geometry_quality_.information_per_point
-                   <<" candidate_count="<<sampling_coverage_.candidates<<" kept="<<sampling_coverage_.retained
-                   <<" normal_bins="<<sampling_coverage_.normal_bins<<" spatial_bins="<<sampling_coverage_.spatial_bins
-                   <<" normal_axis_counts="<<sampling_coverage_.dominant_normal_counts.transpose()
-                   <<" R_mode="<<options_.lidar_covariance_mode
-                   <<" R_spectrum="<<Eigen::SelfAdjointEigenSolver<Mat6d>(observation_covariance).eigenvalues().transpose()
-                   <<" innovation_score="<<innovation_score<<" match_ms="<<match_ms
-                   <<" candidate_posterior_dp="<<candidate_posterior_dp
-                   <<" candidate_posterior_dr="<<candidate_posterior_dr
-                   <<" sequence="<<state_sequence_<<" last_accepted="<<last_accepted_lidar_stamp_
-                   <<" imu_degraded_total_s="<<(last_imu_?last_imu_->quality_.degraded_total_seconds:0.);
-          if(geometry_quality_.valid && geometry_quality_.rank<6 && index_frame%options_.diagnostic_stride==0)
-               LOG(INFO)<<"lio_weak_subspace stamp="<<std::setprecision(16)<<meas.lidar_end_time_
-                        <<" l_ref_m="<<geometry_quality_.reference_length<<" normalized_basis=\n"
-                        <<geometry_quality_.directions.leftCols(6-geometry_quality_.rank);
-          if(accepted) {
-               zjloc::common::Timer::Evaluate([&]() {
-                    poseEstimation(p_frame,p_frame_aux_publish_only);
-               }, "poseEstimate");
-          } else {
+          if (state_callback_)
+          {
+               state_callback_({posterior, ++state_sequence_,
+                                last_accepted_lidar_stamp_, gyro_measurement_variance_});
+          }
+
+          const double match_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - match_start)
+                                      .count();
+          LogFrameDiagnostics(meas, reg, posterior, match_ms);
+
+          // 5. Maintain map/cloud products on accepted frames, or check lock-loss fault on rejection.
+          if (reg.accepted)
+          {
+               zjloc::common::Timer::Evaluate([&]()
+                                              { poseEstimation(p_frame.get(), p_frame_aux_publish_only.get()); },
+                                              "poseEstimate");
+          }
+          else
+          {
                const double uncorrected_age = meas.lidar_end_time_ - last_accepted_lidar_stamp_;
                const bool too_many_rejections =
                    options_.max_consecutive_rejections > 0 &&
@@ -609,48 +721,19 @@ namespace zjloc
                const bool uncorrected_too_long =
                    options_.max_uncorrected_seconds > 0.0 &&
                    uncorrected_age > options_.max_uncorrected_seconds;
-               if (too_many_rejections || uncorrected_too_long) {
+               if (too_many_rejections || uncorrected_too_long)
+               {
                     LOG(ERROR) << std::setprecision(16)
                                << "LIO lock lost; triggering fault. consecutive_rejections="
                                << consecutive_rejections_
                                << " uncorrected_s=" << uncorrected_age
-                               << " reason=" << reason;
+                               << " reason=" << reg.reason;
                     Fail();
                }
           }
 
-          if (pub_data_to_ros)
-          {
-               zjloc::common::Timer::Evaluate([&]()
-                                              {
-                    std::string laser_topic = "velocity";
-                    SE3 pred_pose = eskf_.GetNominalSE3();
-                    Eigen::Vector3d vel_world = eskf_.GetNominalVel();
-                    Eigen::Vector3d vel_base = pred_pose.rotationMatrix().inverse()*vel_world;
-                    pub_data_to_ros(laser_topic, vel_base.x(), 0);
-                    if(index_frame%8==0)
-                    {
-                         laser_topic = "dist";
-                         const Eigen::Vector3d t = pred_pose.translation();
-                         if (has_last_dist_pos_)
-                         {
-                              cumulative_dist_ += (t - last_dist_pos_).norm();
-                         }
-                         last_dist_pos_ = t;
-                         has_last_dist_pos_ = true;
-                         pub_data_to_ros(laser_topic, cumulative_dist_, 0);
-                    } },
-                                              "pub scalar data");
-          }
-
+          PublishScalarDiagnostics();
           index_frame++;
-          p_frame->release();
-          delete p_frame;
-          if (p_frame_aux_publish_only != nullptr)
-          {
-               p_frame_aux_publish_only->release();
-               delete p_frame_aux_publish_only;
-          }
      }
 
      void lidarodom_m::poseEstimation(cloudFrame *p_frame, cloudFrame *p_frame_aux_publish_only)

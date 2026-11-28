@@ -142,11 +142,21 @@ namespace zjloc
 
           int getIndex() { return index_frame; }
 
-          void setFunc(std::function<bool(std::string &topic_name, CloudPtr &cloud, double time)> &fun) { pub_cloud_to_ros = fun; }
-          void setFunc(std::function<bool(std::string &topic_name, double time1, double time2)> &fun) { pub_data_to_ros = fun; }
-          void setFunc(std::function<bool(const CloudPtr &cloud, const SE3 &pose, double time)> &fun) { pub_scantext_data = fun; }
+          void setFunc(std::function<bool(std::string &topic_name, CloudPtr &cloud, double time)> fun) { pub_cloud_to_ros = std::move(fun); }
+          void setFunc(std::function<bool(std::string &topic_name, double time1, double time2)> fun) { pub_data_to_ros = std::move(fun); }
+          void setFunc(std::function<bool(const CloudPtr &cloud, const SE3 &pose, double time)> fun) { pub_scantext_data = std::move(fun); }
 
      private:
+          struct RegistrationResult
+          {
+               bool accepted = false;
+               bool seed = false;
+               double innovation_score = 0.0;
+               const char *reason = "solver_unusable";
+               Mat6d observation_covariance = Mat6d::Identity();
+               SE3 candidate;
+          };
+
           void loadOptions();
           /// 使用IMU初始化
           void TryInitIMU();
@@ -163,6 +173,20 @@ namespace zjloc
 
           /// 处理同步之后的IMU和雷达数据
           void ProcessMeasurements(MeasureGroup &meas);
+
+          void PrepareAuxPoints(const MeasureGroup &meas,
+                                std::vector<point3D> &const_surf,
+                                std::vector<point3D> &const_surf_aux);
+
+          RegistrationResult RunRegistrationAndGate(cloudFrame *p_frame,
+                                                    const ESKFD::Snapshot &prior);
+
+          void LogFrameDiagnostics(const MeasureGroup &meas,
+                                   const RegistrationResult &reg,
+                                   const ESKFD::Snapshot &posterior,
+                                   double match_ms) const;
+
+          void PublishScalarDiagnostics();
 
           void stateInitialization();
 

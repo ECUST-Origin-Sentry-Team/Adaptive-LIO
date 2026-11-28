@@ -7,9 +7,6 @@
 #include <chrono>
 #include <vector>
 
-inline rclcpp::Time get_ros_time(double timestamp) {
-    return rclcpp::Time(static_cast<int64_t>(std::llround(timestamp * 1e9)));
-}
 namespace {
 using namespace std::chrono_literals;
 void require(bool condition, const std::string& message) {

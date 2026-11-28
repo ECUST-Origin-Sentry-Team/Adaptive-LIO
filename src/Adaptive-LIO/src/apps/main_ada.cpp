@@ -1,4 +1,5 @@
 // c++ lib
+#include <atomic>
 #include <cmath>
 #include <vector>
 #include <mutex>
@@ -37,162 +38,16 @@
 #include "common/utility.h"
 #include "preprocess/cloud_convert/cloud_convert2.h"
 #include "lio/lidarodom.h"
+#include "apps/imu_odom_output.h"
 
 #include "scantext_module/Mapping.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 
-nav_msgs::msg::Path laserOdoPath;
-
 DEFINE_string(config_file, "", "Path to adaptive_lio config YAML.");
 DEFINE_string(trajectory_file, "", "Optional committed LiDAR posterior TUM trajectory.");
 
-zjloc::lidarodom_m *lio;
-zjloc::CloudConvert2 *convert;
-std::shared_ptr<scantext::MappingCore> scantext_mapping;
-std::shared_ptr<tf2_ros::TransformBroadcaster> g_tf_broadcaster;
-std::shared_ptr<class ImuOdomOutput> imu_odom_output;
-double gnorm = 1.0;
-zjloc::ImuQualityGate imu_quality_gate;
-
 #define DEBUG_FILE_DIR(name) (std::string(std::string(ROOT_DIR) + "Log/" + name))
-
-inline rclcpp::Time get_ros_time(double timestamp)
-{
-    int32_t sec = std::floor(timestamp);
-    auto nanosec_d = (timestamp - std::floor(timestamp)) * 1e9;
-    uint32_t nanosec = nanosec_d;
-    return rclcpp::Time(sec, nanosec);
-}
-
-#include "apps/imu_odom_output.h"
-
-void livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
-{
-    const auto ingress_time = std::chrono::steady_clock::now();
-    // cloud_vec	一整帧 Livox 点云，被切成的多个子点云
-    // cloud_out	第 i 个子点云（时间片）
-    std::vector<std::vector<point3D>> cloud_vec;
-    std::vector<double> t_out;
-
-    // Use the ROS shared pointer directly to avoid copying the full Livox message.
-    zjloc::common::Timer::Evaluate([&]()
-                                   { convert->Process(msg, cloud_vec, t_out, false); },
-                                   "laser convert");
-
-    if (cloud_vec.empty() || t_out.empty())
-    {
-        return;
-    }
-
-    const size_t segment_count = std::min(cloud_vec.size(), t_out.size());
-    for (size_t i = 0; i < segment_count; i++)
-    {
-        auto &cloud_out = cloud_vec[i];
-        double sample_size = 0.01;
-        std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
-        zjloc::common::Timer::Evaluate([&]()
-                                       { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-            sub_sample_frame(cloud_out, sample_size); },
-                                       "laser ds");
-        lio->pushData(std::move(cloud_out), std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]), false, ingress_time);
-        // pair<本段数据的绝对起始时间,数据持续时长>
-    }
-}
-
-void aux_livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
-{
-    std::vector<std::vector<point3D>> cloud_vec; // 附属雷达只存于第0个时间片
-    std::vector<double> t_out;                   // 只有第0个时间片，代表总体的时间长度
-
-    // Keep auxiliary LiDAR behavior unchanged; only remove the full-message copy.
-    zjloc::common::Timer::Evaluate([&]()
-                                   { convert->Process(msg, cloud_vec, t_out, true); },
-                                   "laser convert");
-
-    if (cloud_vec.empty() || t_out.empty())
-    {
-        return;
-    }
-
-    auto &cloud_out = cloud_vec[0];
-    double sample_size = 0.01;
-    std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
-    zjloc::common::Timer::Evaluate([&]()
-                                   { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-        sub_sample_frame(cloud_out, sample_size);
-        // Sort/finite validation is centralized in pushData before queue locking.
-         },
-                                   "laser ds");
-
-    lio->pushData(std::move(cloud_out), std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9, t_out[0]), true);
-}
-
-void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
-{
-    const auto ingress_time = std::chrono::steady_clock::now();
-    // sensor_msgs::msg::PointCloud2::SharedPtr cloud(new sensor_msgs::msg::PointCloud2(*msg));
-
-    std::vector<std::vector<point3D>> cloud_vec;
-    std::vector<double> t_out;
-    zjloc::common::Timer::Evaluate([&]()
-                                   { convert->Process(msg, cloud_vec, t_out); },
-                                   "laser convert");
-
-    const size_t segment_count = std::min(cloud_vec.size(), t_out.size());
-    for (size_t i = 0; i < segment_count; i++)
-    {
-        auto &cloud_out = cloud_vec[i];
-        double sample_size = lio->getIndex() < 30 ? 0.02 : 0.1;
-        // double sample_size = 0.05;
-        zjloc::common::Timer::Evaluate([&]() { // boost::mt19937_64 g;
-            std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
-            std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-            sub_sample_frame(cloud_out, sample_size);
-        },
-                                       "laser ds");
-
-        // 在ROS2中使用的是nanoseconds().count()来获取时间戳
-        lio->pushData(std::move(cloud_out), std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]), false, ingress_time);
-    }
-}
-
-void imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg)
-{
-    if(imu_odom_output)imu_odom_output->TraceIngress(msg->header.stamp.sec+msg->header.stamp.nanosec*1e-9);
-
-    // sensor_msgs::msg::Imu::SharedPtr msg_temp(new sensor_msgs::msg::Imu(*msg));
-    IMUPtr imu = std::make_shared<zjloc::IMU>(
-        msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9,
-        Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
-        Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z) * gnorm);
-    // Once, after SI conversion: share processed values AND immutable quality with both chains.
-    const auto decision=imu_quality_gate.Process(*imu);
-    // Same opt-in ingress/decision observer in the controlled baseline and fix.
-    // Serialized by the IMU callback group; flushed at process teardown.
-    static std::ofstream imu_trace([]{
-        const char* path=std::getenv("ADAPTIVE_LIO_IMU_TRACE");
-        return path?std::string(path):std::string();
-    }());
-    if(imu_trace.is_open())imu_trace<<std::setprecision(17)<<imu->timestamp_<<' '
-        <<int(decision)<<' '<<imu->quality_.reasons<<' '
-        <<std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()<<'\n';
-    if(decision==zjloc::ImuQualityGate::Decision::Fault) {
-        lio->Fail();
-        LOG_FIRST_N(ERROR,1)<<"IMU quality/time fault; stopped both chains, restart node. reason="<<imu->quality_.reasons;
-        return;
-    }
-    if(decision==zjloc::ImuQualityGate::Decision::Drop) {
-        LOG_EVERY_N(WARNING,200)<<"drop invalid/stale IMU reason="<<imu->quality_.reasons;return;
-    }
-    if(imu->quality_.degraded) { LOG_EVERY_N(WARNING,20)<<"IMU degraded held_mask="<<int(imu->quality_.held_mask)
-        <<" saturation_mask="<<int(imu->quality_.saturation_mask)<<" accumulated_s="<<imu->quality_.degraded_total_seconds; }
-    if (imu_odom_output)
-    {
-        imu_odom_output->OnImu(imu);
-    }
-    lio->pushData(imu);
-}
 
 int main(int argc, char **argv)
 {
@@ -262,7 +117,7 @@ int main(int argc, char **argv)
     std::cout << ANSI_COLOR_GREEN << "config_file:" << config_file << ANSI_COLOR_RESET << std::endl;
 
     // Init Scantext Modules
-    scantext_mapping = std::make_shared<scantext::MappingCore>();
+    auto scantext_mapping = std::make_shared<scantext::MappingCore>();
     scantext::SCParams scantext_params;
 
     // Load configs
@@ -317,7 +172,7 @@ int main(int argc, char **argv)
         std::cerr << "Error loading scantext configs: " << e.what() << std::endl;
     }
 
-    lio = new zjloc::lidarodom_m();
+    auto lio = std::make_unique<zjloc::lidarodom_m>();
     if (!lio->init(config_file))
     {
         return -1;
@@ -400,14 +255,15 @@ int main(int argc, char **argv)
     auto pubLaserOdometryPath = node->create_publisher<nav_msgs::msg::Path>("/odometry_path", 5);
 
     // 创建tf广播器
-    g_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(node);
+    auto tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(node);
+    nav_msgs::msg::Path laser_odo_path;
 
-    imu_odom_output = std::make_shared<ImuOdomOutput>(
-        laserOdoPath,
+    auto imu_odom_output = std::make_shared<ImuOdomOutput>(
+        laser_odo_path,
         pubLaserOdometry,
         pubLaserOdometryPath,
         node->get_clock(),
-        g_tf_broadcaster.get(),
+        tf_broadcaster.get(),
         "odom",
         "aft_mapped");
 
@@ -457,6 +313,8 @@ int main(int argc, char **argv)
 
     struct FaultSupervisor
     {
+        FaultSupervisor(ImuOdomOutput *output, zjloc::lidarodom_m *lio_ptr)
+            : output_(output), lio_(lio_ptr) {}
         void AttachExecutors(rclcpp::Executor *main_exec, rclcpp::Executor *imu_exec)
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -480,13 +338,13 @@ int main(int argc, char **argv)
                 return;
             }
             LOG(ERROR) << "FaultSupervisor triggered by " << source << "; exiting node for clean restart";
-            if (imu_odom_output)
+            if (output_)
             {
-                imu_odom_output->Fail();
+                output_->Fail();
             }
-            if (lio)
+            if (lio_)
             {
-                lio->RequestStop();
+                lio_->RequestStop();
             }
             std::lock_guard<std::mutex> lock(mutex_);
             CancelLocked();
@@ -505,13 +363,15 @@ int main(int argc, char **argv)
                 main_exec_->cancel();
             }
         }
+        ImuOdomOutput *output_ = nullptr;
+        zjloc::lidarodom_m *lio_ = nullptr;
         std::atomic<bool> faulted_{false};
         std::mutex mutex_;
         rclcpp::Executor *main_exec_ = nullptr;
         rclcpp::Executor *imu_exec_ = nullptr;
     };
 
-    FaultSupervisor fault_supervisor;
+    FaultSupervisor fault_supervisor(imu_odom_output.get(), lio.get());
 
     std::ofstream posterior_trajectory;
     if(!FLAGS_trajectory_file.empty()){
@@ -718,14 +578,14 @@ int main(int argc, char **argv)
 
     );
 
-    lio->setFunc(cloud_pub_func);
-    lio->setFunc(data_pub_func);
+    lio->setFunc(std::move(cloud_pub_func));
+    lio->setFunc(std::move(data_pub_func));
     if (scantext_enabled)
     {
-        lio->setFunc(scantext_cbk);
+        lio->setFunc(std::move(scantext_cbk));
     }
 
-    convert = new zjloc::CloudConvert2;
+    auto convert = std::make_unique<zjloc::CloudConvert2>();
     convert->LoadFromYAML(config_file);
 
     std::cout << ANSI_COLOR_GREEN_BOLD << "init successful" << ANSI_COLOR_RESET << std::endl;
@@ -734,7 +594,7 @@ int main(int argc, char **argv)
     const auto aux_topic_cfg = yaml_cfg["common"]["aux_lidar_topic"];
     const std::string aux_laser_topic = aux_topic_cfg ? aux_topic_cfg.as<std::string>() : "";
     std::string imu_topic = yaml_cfg["common"]["imu_topic"].as<std::string>();
-    gnorm = yaml_cfg["common"]["gnorm"].as<double>();
+    const double gnorm = yaml_cfg["common"]["gnorm"].as<double>();
     if(!std::isfinite(gnorm) || gnorm<=0)throw std::runtime_error("gnorm must be finite and positive");
     zjloc::ImuQualityOptions imu_quality_options;
     const auto iq=yaml_cfg["imu_quality"];
@@ -753,9 +613,147 @@ int main(int argc, char **argv)
         if(iq["noise_multiplier"])imu_quality_options.noise_multiplier=iq["noise_multiplier"].as<double>();
         if(iq["recovery_samples"])imu_quality_options.recovery_samples=iq["recovery_samples"].as<int>();
     }
-    imu_quality_gate=zjloc::ImuQualityGate(imu_quality_options);
+    zjloc::ImuQualityGate imu_quality_gate(imu_quality_options);
     if(imu_quality_options.gyro_limit.isZero() || imu_quality_options.accel_limit.isZero())
         LOG(WARNING)<<"IMU saturation limits unspecified for at least one sensor; configure actual SI ranges";
+
+    std::ofstream imu_trace;
+    if (const char *trace_path = std::getenv("ADAPTIVE_LIO_IMU_TRACE"))
+    {
+        if (*trace_path != '\0')
+        {
+            imu_trace.open(trace_path);
+        }
+    }
+
+    auto livox_pcl_cbk = [&](const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
+    {
+        const auto ingress_time = std::chrono::steady_clock::now();
+        std::vector<std::vector<point3D>> cloud_vec;
+        std::vector<double> t_out;
+
+        zjloc::common::Timer::Evaluate([&]()
+                                       { convert->Process(msg, cloud_vec, t_out, false); },
+                                       "laser convert");
+
+        if (cloud_vec.empty() || t_out.empty())
+        {
+            return;
+        }
+
+        const size_t segment_count = std::min(cloud_vec.size(), t_out.size());
+        for (size_t i = 0; i < segment_count; i++)
+        {
+            auto &cloud_out = cloud_vec[i];
+            const double sample_size = 0.01;
+            std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
+            zjloc::common::Timer::Evaluate([&]()
+                                           { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
+                sub_sample_frame(cloud_out, sample_size); },
+                                           "laser ds");
+            lio->pushData(std::move(cloud_out),
+                          std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]),
+                          false, ingress_time);
+        }
+    };
+
+    auto aux_livox_pcl_cbk = [&](const livox_ros_driver2::msg::CustomMsg::ConstSharedPtr msg)
+    {
+        std::vector<std::vector<point3D>> cloud_vec;
+        std::vector<double> t_out;
+
+        zjloc::common::Timer::Evaluate([&]()
+                                       { convert->Process(msg, cloud_vec, t_out, true); },
+                                       "laser convert");
+
+        if (cloud_vec.empty() || t_out.empty())
+        {
+            return;
+        }
+
+        auto &cloud_out = cloud_vec[0];
+        const double sample_size = 0.01;
+        std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
+        zjloc::common::Timer::Evaluate([&]()
+                                       { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
+            sub_sample_frame(cloud_out, sample_size); },
+                                       "laser ds");
+
+        lio->pushData(std::move(cloud_out),
+                      std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9, t_out[0]),
+                      true);
+    };
+
+    auto standard_pcl_cbk = [&](const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+    {
+        const auto ingress_time = std::chrono::steady_clock::now();
+        std::vector<std::vector<point3D>> cloud_vec;
+        std::vector<double> t_out;
+        zjloc::common::Timer::Evaluate([&]()
+                                       { convert->Process(msg, cloud_vec, t_out); },
+                                       "laser convert");
+
+        const size_t segment_count = std::min(cloud_vec.size(), t_out.size());
+        for (size_t i = 0; i < segment_count; i++)
+        {
+            auto &cloud_out = cloud_vec[i];
+            const double sample_size = lio->getIndex() < 30 ? 0.02 : 0.1;
+            zjloc::common::Timer::Evaluate([&]()
+                                           {
+                std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
+                std::shuffle(cloud_out.begin(), cloud_out.end(), g);
+                sub_sample_frame(cloud_out, sample_size); },
+                                           "laser ds");
+
+            lio->pushData(std::move(cloud_out),
+                          std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]),
+                          false, ingress_time);
+        }
+    };
+
+    auto imuHandler = [&](const sensor_msgs::msg::Imu::SharedPtr msg)
+    {
+        const double stamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
+        if (imu_odom_output)
+        {
+            imu_odom_output->TraceIngress(stamp);
+        }
+
+        IMUPtr imu = std::make_shared<zjloc::IMU>(
+            stamp,
+            Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z),
+            Vec3d(msg->linear_acceleration.x, msg->linear_acceleration.y, msg->linear_acceleration.z) * gnorm);
+        // Once, after SI conversion: share processed values AND immutable quality with both chains.
+        const auto decision = imu_quality_gate.Process(*imu);
+        if (imu_trace.is_open())
+        {
+            imu_trace << std::setprecision(17) << imu->timestamp_ << ' '
+                      << int(decision) << ' ' << imu->quality_.reasons << ' '
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() << '\n';
+        }
+        if (decision == zjloc::ImuQualityGate::Decision::Fault)
+        {
+            lio->Fail();
+            LOG_FIRST_N(ERROR, 1) << "IMU quality/time fault; stopped both chains, restart node. reason=" << imu->quality_.reasons;
+            return;
+        }
+        if (decision == zjloc::ImuQualityGate::Decision::Drop)
+        {
+            LOG_EVERY_N(WARNING, 200) << "drop invalid/stale IMU reason=" << imu->quality_.reasons;
+            return;
+        }
+        if (imu->quality_.degraded)
+        {
+            LOG_EVERY_N(WARNING, 20) << "IMU degraded held_mask=" << int(imu->quality_.held_mask)
+                                     << " saturation_mask=" << int(imu->quality_.saturation_mask)
+                                     << " accumulated_s=" << imu->quality_.degraded_total_seconds;
+        }
+        if (imu_odom_output)
+        {
+            imu_odom_output->OnImu(imu);
+        }
+        lio->pushData(imu);
+    };
 
 
     auto sensor_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -811,7 +809,7 @@ int main(int argc, char **argv)
     auto sub_imu_ori = node->create_subscription<sensor_msgs::msg::Imu>(
         imu_topic, imu_qos, imuHandler, imu_sub_options);
 
-    std::thread measurement_process([] {
+    std::thread measurement_process([&] {
         try { lio->run(); }
         catch(const std::exception& e) { LOG(ERROR)<<"LIO worker failed: "<<e.what(); lio->Fail(); }
     });
@@ -865,17 +863,24 @@ int main(int argc, char **argv)
 
     std::cout << ANSI_COLOR_GREEN_BOLD << " out done. " << ANSI_COLOR_RESET << std::endl;
 
-    // Global ROS owners must be released while the local node/context and
-    // middleware bookkeeping are still alive, not during static teardown.
-    // All producers/consumers have already joined above.
+    // Release estimator and ROS owners deterministically while local node/context
+    // bookkeeping is still alive. All producers/consumers have already joined above.
+    if (imu_trace.is_open())
+    {
+        imu_trace.flush();
+    }
+    if (posterior_trajectory.is_open())
+    {
+        posterior_trajectory.flush();
+    }
     lio->SetStateCallback({});
     lio->SetFaultCallback({});
     imu_odom_output->SetFaultCallback({});
     imu_odom_output.reset();
-    g_tf_broadcaster.reset();
+    tf_broadcaster.reset();
     scantext_mapping.reset();
-    delete lio;lio=nullptr;
-    delete convert;convert=nullptr;
-    LOG(INFO)<<"All estimator and global ROS owners released";
+    lio.reset();
+    convert.reset();
+    LOG(INFO)<<"All estimator and ROS owners released";
     return fault_supervisor.Faulted() ? 1 : 0;
 }
