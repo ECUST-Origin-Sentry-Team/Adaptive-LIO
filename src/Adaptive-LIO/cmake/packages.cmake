@@ -66,11 +66,6 @@ link_directories(${CERES_LIBRARY_DIRS})
 find_package(yaml-cpp REQUIRED)
 include_directories(${yaml-cpp_INCLUDE_DIRS})
 
-# livox_ros_driver2
-find_package(livox_ros_driver2 REQUIRED)
-add_definitions(-DLIVOX_ROS2_DRIVER)
-
-
 # 其他thirdparty下的内容
 include_directories(${PROJECT_SOURCE_DIR}/thirdparty/)
 

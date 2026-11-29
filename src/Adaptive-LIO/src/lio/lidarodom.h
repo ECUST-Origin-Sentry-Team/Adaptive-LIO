@@ -16,19 +16,12 @@
 #include "algo/static_imu_init.h"
 #include "lio/lio_utils.h"
 
-#include "common/map.hpp"
-
 #include <condition_variable>
 
 #include "tools/tool_color_printf.hpp"
 #include "common/timer/timer.h"
 #include "common/utility.h"
-#include "common/utils.h"
 #include "tools/point_types.h"
-
-#include <sys/times.h>
-// sys/vtimes.h is non-portable and not available on all systems (e.g., some Linux distributions).
-// It was previously included for timing; we rely on common/timer/timer.h instead. Remove vtimes.h to avoid build errors.
 
 namespace zjloc
 {
@@ -140,8 +133,6 @@ namespace zjloc
           bool Faulted() const { return faulted_.load(); }
           void SetFaultCallback(std::function<void()> callback) { fault_callback_=std::move(callback); }
           void SetStateCallback(std::function<void(const LioStateUpdate&)> callback) { state_callback_=std::move(callback); }
-
-          int getIndex() { return index_frame; }
 
           void setFunc(std::function<bool(std::string &topic_name, CloudPtr &cloud, double time)> fun) { pub_cloud_to_ros = std::move(fun); }
           void setFunc(std::function<bool(std::string &topic_name, double time1, double time2)> fun) { pub_data_to_ros = std::move(fun); }

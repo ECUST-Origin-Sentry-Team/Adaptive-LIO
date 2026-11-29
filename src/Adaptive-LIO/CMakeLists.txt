@@ -32,7 +32,6 @@ find_package(glog REQUIRED)
 find_package(gflags REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(pcl_conversions REQUIRED)
-find_package(message_filters REQUIRED)
 find_package(livox_ros_driver2 REQUIRED)
 
 # Setup include directories
@@ -46,9 +45,7 @@ include_directories(
 
 # Add include directories from found packages
 get_filename_component(pcl_conversions_INCLUDE_DIRS "${pcl_conversions_DIR}/../../../include" ABSOLUTE)
-get_filename_component(message_filters_INCLUDE_DIRS "${message_filters_DIR}/../../../include" ABSOLUTE)
 include_directories(${pcl_conversions_INCLUDE_DIRS})
-include_directories(${message_filters_INCLUDE_DIRS})
 
 link_directories(${PCL_LIBRARY_DIRS})
 add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
@@ -78,7 +75,6 @@ ament_export_dependencies(
   gflags
   yaml-cpp
   pcl_conversions
-  message_filters
 )
 
 
@@ -86,7 +82,6 @@ ament_export_include_directories(
   ${PCL_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIRS}
   ${pcl_conversions_INCLUDE_DIRS}
-  ${message_filters_INCLUDE_DIRS}
 )
 
 ament_export_libraries(
