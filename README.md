@@ -30,7 +30,7 @@
 flowchart TB
     subgraph INPUT["① 传感器接入与质量检查"]
         direction LR
-        L0["主 LiDAR / CustomMsg<br/>帧时间戳 + 逐点 offset_time"] --> L1["格式转换与点时间解析<br/>随机降采样 / 主雷达入队"]
+        L0["主 LiDAR / CustomMsg 或 PointCloud2<br/>帧时间戳与逐点时间"] --> L1["格式转换与点时间解析<br/>随机降采样 / 主雷达入队"]
         I0["IMU / sensor_msgs/Imu<br/>角速度 + 加速度"] --> I1["gnorm 单位换算<br/>时间有效性 / 饱和与故障检查"]
         I1 --> IQ{"IMU 质量判定"}
         IQ -->|可用| I2["统一处理后的 IMU<br/>数值 + 质量掩码 / 噪声尺度"]
@@ -167,7 +167,7 @@ ros2 launch adaptive_lio run.launch.py \
 
 | 方向 | 接口 | 类型 / 说明 |
 |---|---|---|
-| 订阅 | `common.lid_topic` | 主 MID360 点云，`livox_ros_driver2/msg/CustomMsg` |
+| 订阅 | `common.lid_topic` | 主雷达点云，消息类型由 `preprocess.lidar_type` 选择 |
 | 订阅 | `common.aux_lidar_topic` | 可选副 MID360 点云，`livox_ros_driver2/msg/CustomMsg` |
 | 订阅 | `common.imu_topic` | IMU，`sensor_msgs/msg/Imu` |
 | 发布 | `/odom` | `nav_msgs/msg/Odometry`；外层 IMU 重放后的状态，包含位姿、速度相关信息与协方差 |
@@ -216,6 +216,7 @@ LiDAR 观测协方差默认 `odometry.lidar_covariance_mode: fixed`。`adaptive`
 | `common.aux_lidar_topic` | 160 设备话题 | 留空时关闭副雷达订阅 |
 | `common.gnorm` | `9.805` | 按当前数据的 g 单位加速度换算为 m/s²；不要对已为 m/s² 的数据重复缩放 |
 | `common.fusion_aft_to_base_xyzrpy` | 仓库预设外参 | `aft_mapped → base_link` 的安装变换；换车必须重检 |
+| `preprocess.lidar_type` | 1 | 1 Livox AVIA/MID360（`CustomMsg`），2 Velodyne、3 Ouster、4 Robosense、5 Pandar（各驱动的 `PointCloud2` 字段格式） |
 | `preprocess.sweep_cut_num` | `1` | 当前测试按主雷达完整消息处理 |
 | `delay_time` | `0.05` s | 等待 IMU 覆盖后的额外时间策略；`0.0` 需同包实测对照 |
 | `odometry.point_time_model` | `IMU_DESKEW_END` | 唯一有效的当前点时间处理路径 |

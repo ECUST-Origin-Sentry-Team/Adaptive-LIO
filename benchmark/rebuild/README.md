@@ -21,7 +21,7 @@ Use `ros:jazzy-ros-base` (tested image digest `sha256:8eed0a4669bbf43ee331878a4c
    ctest --test-dir /workspace/build-fixed/adaptive_lio -R '^adaptive_lio_' --output-on-failure
    bash /workspace/Adaptive-LIO/benchmark/rebuild/run_regression_probe.sh
    ```
-6. When all build/test activity is idle, on host run `python3 benchmark/rebuild/run_suite.py`. The runner writes a per-run legacy config for the baseline binary with its required Livox selector.
+6. When all build/test activity is idle, on host run `python3 benchmark/rebuild/run_suite.py`.
 7. Analyze using `/workspace/bench/data_venv/bin/python benchmark/rebuild/analyze.py`, then `check_acceptance.py`. Failure is reported, not silently excluded. The acceptance file covers sensor-time behavior; receiver wall stalls remain a separately reported result.
 
 `run_one.py` runs **inside** the sourced ROS container and also supports the fault derivative bag. `analyze_fault.py` verifies FAULT reception/no subsequent received odometry.

@@ -134,6 +134,8 @@ namespace zjloc
           void SetFaultCallback(std::function<void()> callback) { fault_callback_=std::move(callback); }
           void SetStateCallback(std::function<void(const LioStateUpdate&)> callback) { state_callback_=std::move(callback); }
 
+          int getIndex() const { return index_frame.load(); }
+
           void setFunc(std::function<bool(std::string &topic_name, CloudPtr &cloud, double time)> fun) { pub_cloud_to_ros = std::move(fun); }
           void setFunc(std::function<bool(std::string &topic_name, double time1, double time2)> fun) { pub_data_to_ros = std::move(fun); }
           void setFunc(std::function<bool(const CloudPtr &cloud, const SE3 &pose, double time)> fun) { pub_scantext_data = std::move(fun); }

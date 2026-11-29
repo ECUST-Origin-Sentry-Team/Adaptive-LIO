@@ -44,8 +44,8 @@ include_directories(
 )
 
 # Add include directories from found packages
-get_filename_component(pcl_conversions_INCLUDE_DIRS "${pcl_conversions_DIR}/../../../include" ABSOLUTE)
-include_directories(${pcl_conversions_INCLUDE_DIRS})
+get_filename_component(pcl_conversions_header_root "${pcl_conversions_DIR}/../../../include" ABSOLUTE)
+include_directories(${pcl_conversions_header_root})
 
 link_directories(${PCL_LIBRARY_DIRS})
 add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")

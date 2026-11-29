@@ -37,7 +37,6 @@
 #include <yaml-cpp/yaml.h>
 #include <random>
 #include <pcl/common/transforms.h>
-#include <pcl_conversions/pcl_conversions/pcl_conversions.h>
 
 #include "common/utility.h"
 #include "preprocess/cloud_convert/cloud_convert2.h"
@@ -708,6 +707,34 @@ int main(int argc, char **argv)
                       true);
     };
 
+    auto standard_pcl_cbk = [&](const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+    {
+        if (!lidar_input_ready(msg->header)) return;
+        const auto ingress_time = std::chrono::steady_clock::now();
+        std::vector<std::vector<point3D>> cloud_vec;
+        std::vector<double> t_out;
+        zjloc::common::Timer::Evaluate([&]()
+                                       { convert->Process(msg, cloud_vec, t_out); },
+                                       "laser convert");
+
+        const size_t segment_count = std::min(cloud_vec.size(), t_out.size());
+        for (size_t i = 0; i < segment_count; i++)
+        {
+            auto &cloud_out = cloud_vec[i];
+            const double sample_size = lio->getIndex() < 30 ? 0.02 : 0.1;
+            zjloc::common::Timer::Evaluate([&]()
+                                           {
+                std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
+                std::shuffle(cloud_out.begin(), cloud_out.end(), g);
+                sub_sample_frame(cloud_out, sample_size); },
+                                           "laser ds");
+
+            lio->pushData(std::move(cloud_out),
+                          std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]),
+                          false, ingress_time);
+        }
+    };
+
     auto imuHandler = [&](const sensor_msgs::msg::Imu::SharedPtr msg)
     {
         if (startup.Failed()) return;
@@ -828,8 +855,11 @@ int main(int argc, char **argv)
     rclcpp::SubscriptionOptions sensor_sub_options;
     sensor_sub_options.callback_group = sensor_callback_group;
 
-    auto subLaserCloud = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(
-        laser_topic, 100, livox_pcl_cbk, sensor_sub_options);
+    // 创建订阅者
+    std::shared_ptr<void> subLaserCloud =
+        (convert->lidar_type_ == zjloc::CloudConvert2::LidarType::AVIA)
+            ? std::static_pointer_cast<void>(node->create_subscription<livox_ros_driver2::msg::CustomMsg>(laser_topic, 100, livox_pcl_cbk, sensor_sub_options))
+            : std::static_pointer_cast<void>(node->create_subscription<sensor_msgs::msg::PointCloud2>(laser_topic, 100, standard_pcl_cbk, sensor_sub_options));
 
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr subAuxLaserCloud;
     if (!aux_laser_topic.empty()) {
