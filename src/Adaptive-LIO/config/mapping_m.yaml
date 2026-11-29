@@ -2,16 +2,13 @@ YAML: 1.0
 
 preprocess:
   point_filter_num: 1
-  lidar_type: 1 # 1-AVIA 2-velodyne 3-ouster  4-robosense 5-pandar
   blind: 0.1
   sweep_cut_num: 1 # 不要动
 
 common:
-  # imu_topic: /livox/imu #/imu_raw   /gps/gtimu
-  # lid_topic: /livox/lidar #/points_raw  /rslidar_points /velodyne_points
-  imu_topic: /livox/imu_192_168_1_173 #/imu_raw   /gps/gtimu
-  lid_topic: /livox/lidar_192_168_1_173 #/points_raw  /rslidar_points /velodyne_points
-  aux_lidar_topic: /livox/lidar_192_168_1_160 # 副雷达暂不接入；当前仅使用 163 点云和 IMU
+  imu_topic: /livox/imu_192_168_1_173
+  lid_topic: /livox/lidar_192_168_1_173
+  aux_lidar_topic: /livox/lidar_192_168_1_160
   gnorm: 9.805 # Livox IMU reports acceleration in g; convert to m/s^2 before ESKF integration
   # Fusion frame alignment
   # Assume IMU frame == aft_mapped frame.

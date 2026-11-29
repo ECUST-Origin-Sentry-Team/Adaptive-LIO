@@ -167,8 +167,9 @@ ros2 launch adaptive_lio run.launch.py \
 
 | 方向 | 接口 | 类型 / 说明 |
 |---|---|---|
-| 订阅 | `common.lid_topic` | 主 LiDAR 点云；默认 `/livox/lidar_192_168_1_163` |
-| 订阅 | `common.imu_topic` | IMU；默认 `/livox/imu_192_168_1_163` |
+| 订阅 | `common.lid_topic` | 主 MID360 点云，`livox_ros_driver2/msg/CustomMsg` |
+| 订阅 | `common.aux_lidar_topic` | 可选副 MID360 点云，`livox_ros_driver2/msg/CustomMsg` |
+| 订阅 | `common.imu_topic` | IMU，`sensor_msgs/msg/Imu` |
 | 发布 | `/odom` | `nav_msgs/msg/Odometry`；外层 IMU 重放后的状态，包含位姿、速度相关信息与协方差 |
 | 发布 | `/tf` | `odom → aft_mapped → base_link` |
 | 发布 | `/odometry_path` | `nav_msgs/msg/Path`；有限长度历史轨迹 |
@@ -207,11 +208,12 @@ LiDAR 观测协方差默认 `odometry.lidar_covariance_mode: fixed`。`adaptive`
 
 ## 配置指南
 
-默认配置：[`src/Adaptive-LIO/config/mapping_m.yaml`](src/Adaptive-LIO/config/mapping_m.yaml)；低等待时间对照：[`mapping_m_low_delay.yaml`](src/Adaptive-LIO/config/mapping_m_low_delay.yaml)。两者主要差别是 `delay_time`（分别为 **0.05 s** 与 **0.0 s**）。
+默认实车配置见 [`mapping_m.yaml`](src/Adaptive-LIO/config/mapping_m.yaml)。历史低延迟对照见 [Low-Delay-Time 对照记录](benchmark/low_delay_compare/README.md)。
 
 | 配置键 | 默认值 | 含义 / 使用提示 |
 |---|---|---|
-| `common.lid_topic` / `common.imu_topic` | 163 设备话题 | 首先核对实际输入，设备不同必须修改 |
+| `common.lid_topic` / `common.imu_topic` | 173 设备话题 | 核对设备和回放数据中的实际话题 |
+| `common.aux_lidar_topic` | 160 设备话题 | 留空时关闭副雷达订阅 |
 | `common.gnorm` | `9.805` | 按当前数据的 g 单位加速度换算为 m/s²；不要对已为 m/s² 的数据重复缩放 |
 | `common.fusion_aft_to_base_xyzrpy` | 仓库预设外参 | `aft_mapped → base_link` 的安装变换；换车必须重检 |
 | `preprocess.sweep_cut_num` | `1` | 当前测试按主雷达完整消息处理 |

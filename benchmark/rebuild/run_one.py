@@ -26,11 +26,20 @@ def main():
     ap = argparse.ArgumentParser()
     for name in ('binary', 'bag', 'config', 'output'):
         ap.add_argument('--' + name, required=True)
+    ap.add_argument('--legacy-lidar-type', action='store_true',
+                    help='Add the Livox selector required by the historical baseline binary')
     ap.add_argument('--domain', type=int, default=81)
     ap.add_argument('--drain', type=float, default=15)
     args = ap.parse_args()
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=False)
+    if args.legacy_lidar_type:
+        config = out / 'legacy_config.yaml'
+        source = Path(args.config).read_text()
+        if source.count('\npreprocess:\n') != 1:
+            raise ValueError(f'expected one preprocess section in {args.config}')
+        config.write_text(source.replace('\npreprocess:\n', '\npreprocess:\n  lidar_type: 1\n', 1))
+        args.config = str(config)
     env = dict(os.environ, ROS_DOMAIN_ID=str(args.domain), ROS_LOG_DIR=str(out / 'ros_logs'),
                ADAPTIVE_LIO_OUTPUT_TRACE=str(out / 'output_trace.tsv'),
                ADAPTIVE_LIO_IMU_TRACE=str(out / 'imu_trace.tsv'))

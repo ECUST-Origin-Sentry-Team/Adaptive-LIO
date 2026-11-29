@@ -41,6 +41,8 @@ def main():
                            'exec python3 "$@"', 'runner', str(ROOT / 'run_one.py'),
                            '--binary', binary, '--bag', bag, '--config', str(ROOT / config),
                            '--output', str(run)]
+                if version == 'baseline':
+                    command.append('--legacy-lidar-type')
                 print('RUN', case, version, repeat, flush=True)
                 subprocess.run(command, check=True)
                 order.append({'case': case, 'version': version, 'repeat': repeat, 'path': str(run)})
