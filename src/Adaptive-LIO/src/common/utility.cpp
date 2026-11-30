@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
+#include <random>
 #include <utility>
 
 #include <tsl/robin_map.h>
@@ -46,10 +48,61 @@ double AngularDistance(const Eigen::Quaterniond &q_a, const Eigen::Quaterniond &
      return std::acos(cos_angle) * 180 / M_PI;
 }
 
+namespace
+{
+using VoxelIndices = tsl::robin_map<voxel, size_t>;
+
+void copy_voxel_representatives(const std::vector<point3D> &frame, const VoxelIndices &selected,
+                                std::vector<point3D> &sampled)
+{
+     sampled.reserve(selected.size());
+     for (const auto &[_, idx] : selected)
+     {
+          sampled.push_back(frame[idx]);
+     }
+}
+} // namespace
+
 void sub_sample_frame(std::vector<point3D> &frame, double size_voxel)
 {
      std::vector<point3D> sampled;
      grid_sampling(frame, sampled, size_voxel);
+     frame.swap(sampled);
+}
+
+void random_voxel_sampling(std::vector<point3D> &frame, double size_voxel)
+{
+     if (frame.size() < 2)
+     {
+          sub_sample_frame(frame, size_voxel);
+          return;
+     }
+
+     VoxelIndices selected;
+     // Match the original bucket count to preserve representative order.
+     selected.reserve(frame.size() / 4);
+     {
+          // Build keys in scan order so shuffled lookups touch a compact array.
+          std::vector<voxel> keys;
+          keys.reserve(frame.size());
+          for (const auto &point : frame)
+          {
+               keys.push_back(voxel::coordinates(point.point, size_voxel));
+          }
+
+          std::vector<size_t> indices(frame.size());
+          std::iota(indices.begin(), indices.end(), size_t{0});
+          std::mt19937_64 rng(0);
+          std::shuffle(indices.begin(), indices.end(), rng);
+
+          for (const size_t idx : indices)
+          {
+               selected.try_emplace(keys[idx], idx);
+          }
+     }
+
+     std::vector<point3D> sampled;
+     copy_voxel_representatives(frame, selected, sampled);
      frame.swap(sampled);
 }
 
@@ -61,23 +114,15 @@ void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keyp
           return;
      }
 
-     tsl::robin_map<voxel, size_t> selected;
-     // Start with the same bucket count as the original full-point sampler.
+     VoxelIndices selected;
      selected.reserve(frame.size() / 4);
-
      for (size_t i = 0; i < frame.size(); ++i)
      {
           const voxel vox = voxel::coordinates(frame[i].point, size_voxel_subsampling);
           selected.try_emplace(vox, i);
      }
-
-     keypoints.reserve(selected.size());
-     for (const auto &[_, idx] : selected)
-     {
-          keypoints.push_back(frame[idx]);
-     }
+     copy_voxel_representatives(frame, selected, keypoints);
 }
-
 
 void subSampleFrame(std::vector<point3D> &frame, double size_voxel)
 {

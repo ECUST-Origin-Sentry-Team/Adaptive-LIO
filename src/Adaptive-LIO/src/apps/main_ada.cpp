@@ -35,7 +35,6 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
-#include <random>
 #include <pcl/common/transforms.h>
 
 #include "common/utility.h"
@@ -668,11 +667,8 @@ int main(int argc, char **argv)
         {
             auto &cloud_out = cloud_vec[i];
             const double sample_size = 0.01;
-            std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
-            zjloc::common::Timer::Evaluate([&]()
-                                           { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-                sub_sample_frame(cloud_out, sample_size); },
-                                           "laser ds");
+            zjloc::common::Timer::Evaluate(
+                [&] { random_voxel_sampling(cloud_out, sample_size); }, "laser ds");
             lio->pushData(std::move(cloud_out),
                           std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]),
                           false, ingress_time);
@@ -696,11 +692,8 @@ int main(int argc, char **argv)
 
         auto &cloud_out = cloud_vec[0];
         const double sample_size = 0.01;
-        std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
-        zjloc::common::Timer::Evaluate([&]()
-                                       { std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-            sub_sample_frame(cloud_out, sample_size); },
-                                       "laser ds");
+        zjloc::common::Timer::Evaluate(
+            [&] { random_voxel_sampling(cloud_out, sample_size); }, "laser ds");
 
         lio->pushData(std::move(cloud_out),
                       std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9, t_out[0]),
@@ -722,12 +715,8 @@ int main(int argc, char **argv)
         {
             auto &cloud_out = cloud_vec[i];
             const double sample_size = lio->getIndex() < 30 ? 0.02 : 0.1;
-            zjloc::common::Timer::Evaluate([&]()
-                                           {
-                std::mt19937_64 g(0); // deterministic per frame, independent of executor thread
-                std::shuffle(cloud_out.begin(), cloud_out.end(), g);
-                sub_sample_frame(cloud_out, sample_size); },
-                                           "laser ds");
+            zjloc::common::Timer::Evaluate(
+                [&] { random_voxel_sampling(cloud_out, sample_size); }, "laser ds");
 
             lio->pushData(std::move(cloud_out),
                           std::make_pair(msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9 + t_out[i] - t_out[0], t_out[0]),

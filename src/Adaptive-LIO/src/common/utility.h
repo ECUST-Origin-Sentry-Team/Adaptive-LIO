@@ -16,6 +16,9 @@ double AngularDistance(const Eigen::Quaterniond &q_a, const Eigen::Quaterniond &
 // Keep the first point in each occupied voxel and emit them in hash-table order.
 void sub_sample_frame(std::vector<point3D> &frame, double size_voxel);
 
+// Shuffle indices with a fresh fixed seed for each frame or segment.
+void random_voxel_sampling(std::vector<point3D> &frame, double size_voxel);
+
 void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keypoints, double size_voxel_subsampling);
 
 void subSampleFrame(std::vector<point3D> &frame, double size_voxel);

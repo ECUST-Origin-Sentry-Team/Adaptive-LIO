@@ -1,6 +1,8 @@
 #include "common/utility.h"
 
+#include <algorithm>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 
 namespace {
@@ -76,10 +78,18 @@ int main() {
                 auto actual = input;
                 sub_sample_frame(actual, voxel_size);
                 CheckSameFrame(actual, expected);
+
+                auto shuffled = input;
+                std::mt19937_64 rng(0);
+                std::shuffle(shuffled.begin(), shuffled.end(), rng);
+                const auto expected_random = LegacySample(shuffled, voxel_size);
+                actual = input;
+                random_voxel_sampling(actual, voxel_size);
+                CheckSameFrame(actual, expected_random);
             }
         }
 
-        std::cout << "PASS indexed voxel sampling: legacy representatives, metadata and hash-table order\n";
+        std::cout << "PASS indexed voxel sampling: ordered and seeded shuffled results match legacy\n";
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << '\n';
         return 1;
