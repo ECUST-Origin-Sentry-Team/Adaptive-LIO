@@ -281,10 +281,10 @@ namespace zjloc
                           << ", duration=" << data.second << "]";
                return;
           }
-          msg.erase(std::remove_if(msg.begin(),msg.end(),[](const point3D& p){
-               return !std::isfinite(p.timestamp)||!p.raw_point.allFinite();
-          }),msg.end());
-          if (is_aux) SortFinitePoints(msg);
+          if (is_aux)
+               SortFinitePoints(msg);
+          else
+               RemoveNonFinitePoints(msg);
           bool queue_overflow = false;
           {
                // getMeasureMents() reads all lidar/imu queues while holding mtx_buf.

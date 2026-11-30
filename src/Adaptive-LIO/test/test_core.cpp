@@ -104,6 +104,19 @@ try {
     quality.residuals=10;check(!AcceptMatch(quality,50,s,s.nav.GetSE3(),Mat6d::Identity()*.01,100,score),"weak support");
     quality.residuals=100;quality.final_cost=20;check(!AcceptMatch(quality,50,s,s.nav.GetSE3(),Mat6d::Identity()*.01,100,score),"diverging solve");
     struct Point{double timestamp;Vec3d raw_point=Vec3d::Zero();};
+    std::vector<Point> unordered = {
+        {2.0, Vec3d(1, 0, 0)}, {1.0}, {std::numeric_limits<double>::quiet_NaN()},
+        {2.0, Vec3d(2, 0, 0)}, {0.0, Vec3d(0, std::numeric_limits<double>::infinity(), 0)}
+    };
+    auto main_points = unordered;
+    RemoveNonFinitePoints(main_points);
+    check(main_points.size() == 3 && main_points[0].timestamp == 2.0 &&
+          main_points[1].timestamp == 1.0 && main_points[2].raw_point.x() == 2.0,
+          "main point filtering changed the input order");
+    SortFinitePoints(unordered);
+    check(unordered.size() == 3 && unordered[0].timestamp == 1.0 &&
+          unordered[1].raw_point.x() == 1.0 && unordered[2].raw_point.x() == 2.0,
+          "auxiliary point filtering lost timestamp order or tie order");
     std::vector<Point> points={{1.1},{1.3},{1.0},{1.2},{.9},{std::numeric_limits<double>::quiet_NaN()}};
     SortFinitePoints(points);check(points.size()==5,"finite points");size_t cursor=0;
     std::vector<Point> first,second;CropAuxPoints(points,cursor,1.0,1.2,0,first);

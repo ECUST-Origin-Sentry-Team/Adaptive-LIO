@@ -3,11 +3,19 @@
 #include <cmath>
 #include <vector>
 namespace zjloc {
-template<class Point> void SortFinitePoints(std::vector<Point>& points) {
-    points.erase(std::remove_if(points.begin(),points.end(),[](const Point& p){
-        return !std::isfinite(p.timestamp)||!p.raw_point.allFinite();
-    }),points.end());
-    std::stable_sort(points.begin(),points.end(),[](const Point& a,const Point& b){return a.timestamp<b.timestamp;});
+template<class Point>
+void RemoveNonFinitePoints(std::vector<Point>& points) {
+    points.erase(std::remove_if(points.begin(), points.end(), [](const Point& point) {
+        return !std::isfinite(point.timestamp) || !point.raw_point.allFinite();
+    }), points.end());
+}
+
+template<class Point>
+void SortFinitePoints(std::vector<Point>& points) {
+    RemoveNonFinitePoints(points);
+    std::stable_sort(points.begin(), points.end(), [](const Point& a, const Point& b) {
+        return a.timestamp < b.timestamp;
+    });
 }
 // The packet is sorted by timestamp. In [begin, end), expired points are
 // consumed and future points remain. The earlier window owns any overlap.
