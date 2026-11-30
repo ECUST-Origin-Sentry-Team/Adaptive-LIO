@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
+
+#include <tsl/robin_set.h>
 
 double AngularDistance(const Eigen::Matrix3d &rota, const Eigen::Matrix3d &rotb)
 {
@@ -45,20 +48,27 @@ double AngularDistance(const Eigen::Quaterniond &q_a, const Eigen::Quaterniond &
 
 void sub_sample_frame(std::vector<point3D> &frame, double size_voxel)
 {
-     tsl::robin_map<voxel, point3D> grid;
-     grid.reserve(size_t(frame.size() / 4.));
-     for (int i = 0; i < (int)frame.size(); i++)
+     if (frame.size() < 2)
+     {
+          return;
+     }
+
+     tsl::robin_set<voxel> seen;
+     seen.reserve(frame.size() / 4);
+     size_t write_idx = 0;
+     for (size_t i = 0; i < frame.size(); ++i)
      {
           const voxel vox = voxel::coordinates(frame[i].point, size_voxel);
-          if (grid.find(vox) == grid.end())
-               grid[vox] = frame[i];
+          if (seen.insert(vox).second)
+          {
+               if (write_idx != i)
+               {
+                    frame[write_idx] = std::move(frame[i]);
+               }
+               ++write_idx;
+          }
      }
-     frame.resize(0);
-     frame.reserve(grid.size());
-     for (const auto &[_, point] : grid)
-     {
-          frame.push_back(point);
-     }
+     frame.resize(write_idx);
 }
 
 void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keypoints, double size_voxel_subsampling)
