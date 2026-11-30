@@ -76,6 +76,13 @@ namespace zjloc
             return;
         }
 
+        const int filtered_size = 1 + (plsize - 1) / std::max(1, point_filter_num_);
+        const int segment_capacity = 1 + (filtered_size - 1) / sweep_cut_num;
+        for (auto &cloud : v_cloud)
+        {
+            cloud.reserve(segment_capacity);
+        }
+
         delta_time = timespan_ / sweep_cut_num;
         // 每一个小片段结束时的相对时间
         v_timestamp.resize(sweep_cut_num);
@@ -142,6 +149,7 @@ namespace zjloc
             return;
         }
 
+        v_cloud[0].reserve(1 + (plsize - 1) / std::max(1, point_filter_num_));
         v_timestamp.resize(1);
         v_timestamp[0] = timespan_;
 
