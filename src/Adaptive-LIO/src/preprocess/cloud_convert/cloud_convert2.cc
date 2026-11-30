@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
+#include <stdexcept>
 // #include <execution>
 
 namespace zjloc
@@ -76,11 +77,9 @@ namespace zjloc
             return;
         }
 
-        const int filtered_size = 1 + (plsize - 1) / std::max(1, point_filter_num_);
-        const int segment_capacity = 1 + (filtered_size - 1) / sweep_cut_num;
-        for (auto &cloud : v_cloud)
+        if (sweep_cut_num == 1)
         {
-            cloud.reserve(segment_capacity);
+            v_cloud[0].reserve(1 + (plsize - 1) / point_filter_num_);
         }
 
         delta_time = timespan_ / sweep_cut_num;
@@ -91,43 +90,35 @@ namespace zjloc
 
         for (int i = 0; i < plsize; i++)
         {
-            if (!(std::isfinite(msg->points[i].x) &&
-                  std::isfinite(msg->points[i].y) &&
-                  std::isfinite(msg->points[i].z)))
+            const auto &pt = msg->points[i];
+            if (!(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)))
                 continue;
 
-            if (msg->points[i].offset_time / tm_scale > timespan_)
+            const double relative_time = pt.offset_time / tm_scale;
+            if (relative_time > timespan_)
             {
-                std::cout << "------" << __FUNCTION__ << ", " << __LINE__ << ", error timespan:" << timespan_ << " < " << msg->points[i].offset_time << std::endl;
+                std::cout << "------" << __FUNCTION__ << ", " << __LINE__ << ", error timespan:" << timespan_ << " < " << pt.offset_time << std::endl;
                 continue;
             }
             if (i % point_filter_num_ != 0)
                 continue;
 
-            double range = msg->points[i].x * msg->points[i].x + msg->points[i].y * msg->points[i].y +
-                           msg->points[i].z * msg->points[i].z;
+            const double range = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
             if (range > 250 * 250 || range < blind * blind)
                 continue;
 
-            if (/*(msg->points[i].line < N_SCANS) &&*/ ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
+            if ((pt.tag & 0x30) == 0x10 || (pt.tag & 0x30) == 0x00)
             {
-                point3D point_temp;
-                point_temp.raw_point = Eigen::Vector3d(msg->points[i].x, msg->points[i].y, msg->points[i].z);
-                point_temp.point = point_temp.raw_point;
-                point_temp.relative_time = msg->points[i].offset_time / tm_scale; // seconds after conversion by tm_scale
-                point_temp.intensity = msg->points[i].reflectivity;
-                // 绝对时间戳
-                point_temp.timestamp = headertime + point_temp.relative_time;
-
-                int id = static_cast<int>((msg->points[i].offset_time / tm_scale) / delta_time); //  get id
-                id = std::clamp(id, 0, sweep_cut_num - 1);
-                // 当前点在它所属的那个小时间段内的归一化时间比例
-                point_temp.alpha_time = point_temp.relative_time / delta_time - id;
-                // 记录每个小时间分段的时间跨度
-                point_temp.timespan = delta_time;
-                point_temp.ring = msg->points[i].line;
-
-                v_cloud[id].push_back(point_temp);
+                const int id = std::clamp(static_cast<int>(relative_time / delta_time), 0, sweep_cut_num - 1);
+                auto &point = v_cloud[id].emplace_back();
+                point.raw_point = Eigen::Vector3d(pt.x, pt.y, pt.z);
+                point.point = point.raw_point;
+                point.relative_time = relative_time;
+                point.intensity = pt.reflectivity;
+                point.timestamp = headertime + relative_time;
+                point.alpha_time = relative_time / delta_time - id;
+                point.timespan = delta_time;
+                point.ring = pt.line;
             }
         }
     }
@@ -149,7 +140,7 @@ namespace zjloc
             return;
         }
 
-        v_cloud[0].reserve(1 + (plsize - 1) / std::max(1, point_filter_num_));
+        v_cloud[0].reserve(1 + (plsize - 1) / point_filter_num_);
         v_timestamp.resize(1);
         v_timestamp[0] = timespan_;
 
@@ -166,22 +157,17 @@ namespace zjloc
             if (range > 250 * 250 || range < blind * blind)
                 continue;
 
-            if (/*(msg->points[i].line < N_SCANS) &&*/ ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
+            if ((pt.tag & 0x30) == 0x10 || (pt.tag & 0x30) == 0x00)
             {
-                point3D point_temp;
-                point_temp.raw_point = Eigen::Vector3d(pt.x, pt.y, pt.z);
-                point_temp.point = point_temp.raw_point;
-                point_temp.intensity = pt.reflectivity;
-                point_temp.ring = pt.line;
-
-                point_temp.relative_time = pt.offset_time / tm_scale;
-                point_temp.timestamp = headertime + point_temp.relative_time;
-
-                point_temp.timespan = timespan_;
-
-                point_temp.alpha_time = point_temp.relative_time / timespan_;
-
-                v_cloud[0].push_back(point_temp);
+                auto &point = v_cloud[0].emplace_back();
+                point.raw_point = Eigen::Vector3d(pt.x, pt.y, pt.z);
+                point.point = point.raw_point;
+                point.intensity = pt.reflectivity;
+                point.ring = pt.line;
+                point.relative_time = pt.offset_time / tm_scale;
+                point.timestamp = headertime + point.relative_time;
+                point.timespan = timespan_;
+                point.alpha_time = point.relative_time / timespan_;
             }
         }
     }
@@ -483,7 +469,12 @@ namespace zjloc
         auto yaml = YAML::LoadFile(yaml_file);
         int lidar_type = yaml["preprocess"]["lidar_type"].as<int>();
 
-        point_filter_num_ = yaml["preprocess"]["point_filter_num"].as<int>();
+        const int point_filter_num = yaml["preprocess"]["point_filter_num"].as<int>();
+        if (point_filter_num <= 0)
+        {
+            throw std::runtime_error("preprocess.point_filter_num must be positive");
+        }
+        point_filter_num_ = point_filter_num;
         sweep_cut_num = yaml["preprocess"]["sweep_cut_num"].as<int>();
         blind = yaml["preprocess"]["blind"].as<double>();
         if(yaml["preprocess"]["degenerate_window_num"])
