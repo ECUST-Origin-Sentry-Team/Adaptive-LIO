@@ -9,15 +9,28 @@ template<class Point> void SortFinitePoints(std::vector<Point>& points) {
     }),points.end());
     std::stable_sort(points.begin(),points.end(),[](const Point& a,const Point& b){return a.timestamp<b.timestamp;});
 }
-// Half-open [begin,end): future points remain in the packet, expired points
-// are consumed. If the main windows overlap, the earlier window owns a point.
-template<class Point> void CropAuxPoints(const std::vector<Point>& points,size_t& cursor,
-                                         double begin,double end,double offset,std::vector<Point>& out) {
-    while(cursor<points.size()){
-        const double t=points[cursor].timestamp+offset;
-        if(t>=end)break;
-        if(t>=begin){auto p=points[cursor];p.timestamp=t;out.push_back(std::move(p));}
-        ++cursor;
+// The packet is sorted by timestamp. In [begin, end), expired points are
+// consumed and future points remain. The earlier window owns any overlap.
+template<class Point>
+void CropAuxPoints(const std::vector<Point>& points, size_t& cursor,
+                   double begin, double end, double offset, std::vector<Point>& out) {
+    if (cursor >= points.size()) {
+        return;
     }
+
+    const auto before = [offset](const Point& point, double boundary) {
+        return !(point.timestamp + offset >= boundary);
+    };
+    const auto first_unread = points.begin() + cursor;
+    const auto first_future = std::lower_bound(first_unread, points.end(), end, before);
+    const auto first_in_window = std::lower_bound(first_unread, first_future, begin, before);
+    if (first_in_window != first_future) {
+        const auto previous_size = out.size();
+        out.insert(out.end(), first_in_window, first_future);
+        for (auto point = out.begin() + previous_size; point != out.end(); ++point) {
+            point->timestamp += offset;
+        }
+    }
+    cursor = first_future - points.begin();
 }
 } // namespace zjloc

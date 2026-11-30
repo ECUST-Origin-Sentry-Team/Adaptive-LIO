@@ -1386,9 +1386,6 @@ namespace zjloc
                     const double query_end = crop_end + sync_margin;
                     const double aux_offset = options_.aux_lidar_time_offset;
 
-                    meas.aux_lidar_.clear();
-                    meas.aux_lidar_.reserve(13000);
-
                     while (!aux_lidar_buffer_.empty())
                     {
                          auto &aux_time = aux_lidar_time_buffer_.front();
