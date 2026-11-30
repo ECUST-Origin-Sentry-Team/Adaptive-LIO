@@ -4,7 +4,7 @@
 #include <cmath>
 #include <utility>
 
-#include <tsl/robin_set.h>
+#include <tsl/robin_map.h>
 
 double AngularDistance(const Eigen::Matrix3d &rota, const Eigen::Matrix3d &rotb)
 {
@@ -48,27 +48,9 @@ double AngularDistance(const Eigen::Quaterniond &q_a, const Eigen::Quaterniond &
 
 void sub_sample_frame(std::vector<point3D> &frame, double size_voxel)
 {
-     if (frame.size() < 2)
-     {
-          return;
-     }
-
-     tsl::robin_set<voxel> seen;
-     seen.reserve(frame.size() / 4);
-     size_t write_idx = 0;
-     for (size_t i = 0; i < frame.size(); ++i)
-     {
-          const voxel vox = voxel::coordinates(frame[i].point, size_voxel);
-          if (seen.insert(vox).second)
-          {
-               if (write_idx != i)
-               {
-                    frame[write_idx] = std::move(frame[i]);
-               }
-               ++write_idx;
-          }
-     }
-     frame.resize(write_idx);
+     std::vector<point3D> sampled;
+     grid_sampling(frame, sampled, size_voxel);
+     frame.swap(sampled);
 }
 
 void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keypoints, double size_voxel_subsampling)
@@ -79,18 +61,14 @@ void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keyp
           return;
      }
 
-     // Direct voxel sampling avoids copying the whole input frame before downsampling.
-     // Semantics stay the same as sub_sample_frame(): one representative point per voxel.
      tsl::robin_map<voxel, size_t> selected;
-     selected.reserve(std::max<size_t>(frame.size() / 4, 1));
+     // Start with the same bucket count as the original full-point sampler.
+     selected.reserve(frame.size() / 4);
 
      for (size_t i = 0; i < frame.size(); ++i)
      {
           const voxel vox = voxel::coordinates(frame[i].point, size_voxel_subsampling);
-          if (selected.find(vox) == selected.end())
-          {
-               selected[vox] = i;
-          }
+          selected.try_emplace(vox, i);
      }
 
      keypoints.reserve(selected.size());

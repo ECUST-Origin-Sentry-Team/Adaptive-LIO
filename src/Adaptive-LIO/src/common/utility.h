@@ -13,7 +13,7 @@ double AngularDistance(const Eigen::Vector3d &qa, const Eigen::Vector3d &qb);
 
 double AngularDistance(const Eigen::Quaterniond &q_a, const Eigen::Quaterniond &q_b);
 
-// Keep the first point in each occupied voxel, in input order.
+// Keep the first point in each occupied voxel and emit them in hash-table order.
 void sub_sample_frame(std::vector<point3D> &frame, double size_voxel);
 
 void grid_sampling(const std::vector<point3D> &frame, std::vector<point3D> &keypoints, double size_voxel_subsampling);
