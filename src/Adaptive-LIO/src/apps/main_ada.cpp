@@ -569,6 +569,8 @@ int main(int argc, char **argv)
 
     auto convert = std::make_unique<zjloc::CloudConvert2>();
     convert->LoadFromYAML(config_file);
+    auto aux_convert = std::make_unique<zjloc::CloudConvert2>();
+    aux_convert->LoadFromYAML(config_file);
 
     std::cout << ANSI_COLOR_GREEN_BOLD << "init successful" << ANSI_COLOR_RESET << std::endl;
 
@@ -692,8 +694,8 @@ int main(int argc, char **argv)
         std::vector<double> t_out;
 
         zjloc::common::Timer::Evaluate([&]()
-                                       { convert->Process(msg, cloud_vec, t_out, true); },
-                                       "laser convert");
+                                       { aux_convert->Process(msg, cloud_vec, t_out, true); },
+                                       "aux laser convert");
 
         if (cloud_vec.empty() || t_out.empty())
         {
@@ -861,8 +863,12 @@ int main(int argc, char **argv)
             : std::static_pointer_cast<void>(node->create_subscription<sensor_msgs::msg::PointCloud2>(laser_topic, 100, standard_pcl_cbk, sensor_sub_options));
 
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr subAuxLaserCloud;
+    auto aux_sensor_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions aux_sensor_sub_options;
+    aux_sensor_sub_options.callback_group = aux_sensor_callback_group;
     if (!aux_laser_topic.empty()) {
-        subAuxLaserCloud = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(aux_laser_topic, 100, aux_livox_pcl_cbk, sensor_sub_options);
+        subAuxLaserCloud = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(
+            aux_laser_topic, 100, aux_livox_pcl_cbk, aux_sensor_sub_options);
     }
 
     // Do not let point-cloud processing monopolize the IMU callback executor.

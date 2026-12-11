@@ -123,7 +123,35 @@ int main()
       Require(b1 - b0 == 5000000ULL, "Reboot on handle 173 affected handle 160");
     }
 
-    std::cout << "PASS DeviceClockSync: PTP passthrough, jitter immunity, cross-socket sync, slew convergence, multi-handle reboot\n";
+    // 5. Dual-MID360 (173 + 160) with different boot times and asymmetric initial host delay
+    // converge smoothly onto the same host clock without breaking monotonicity.
+    {
+      DeviceClockSync sync;
+      const uint64_t host_base = 1765000000000000000ULL;
+      const uint64_t dev_173_base = 15000000000ULL;
+      const uint64_t dev_160_base = 82000000000ULL;
+      // 173 starts cleanly; 160 first packet suffers a 10ms startup burst delay.
+      uint64_t prev_173 = sync.MapTimestamp(
+        173, DeviceClockSync::kTypeNoSync, dev_173_base, host_base);
+      uint64_t prev_160 = sync.MapTimestamp(
+        160, DeviceClockSync::kTypeNoSync, dev_160_base, host_base + 10000000ULL);
+      for (int i = 1; i <= 2500; ++i) {
+        const uint64_t elapsed = static_cast<uint64_t>(i) * 5000000ULL;  // 12.5s total
+        const uint64_t t_173 = sync.MapTimestamp(
+          173, DeviceClockSync::kTypeNoSync, dev_173_base + elapsed, host_base + elapsed);
+        const uint64_t t_160 = sync.MapTimestamp(
+          160, DeviceClockSync::kTypeNoSync, dev_160_base + elapsed, host_base + elapsed);
+        Require(t_173 > prev_173 && t_160 > prev_160, "Dual-LiDAR slew broke monotonicity");
+        prev_173 = t_173;
+        prev_160 = t_160;
+      }
+      const int64_t inter_lidar_skew_ns =
+        static_cast<int64_t>(prev_160) - static_cast<int64_t>(prev_173);
+      Require(std::llabs(inter_lidar_skew_ns) < 100000LL,
+              "Dual-MID360 handles failed to converge onto common host clock");
+    }
+
+    std::cout << "PASS DeviceClockSync: PTP passthrough, jitter immunity, cross-socket sync, slew convergence, multi-handle reboot, dual-MID360 alignment\n";
     return 0;
   } catch (const std::exception & e) {
     std::cerr << "FAIL " << e.what() << '\n';

@@ -51,10 +51,11 @@ public:
     // (e.g. sensor reboot or prolonged link interruption).
     uint64_t reset_threshold_ns = 1000000000ULL;
     // Asymmetric bounded slew to shed initial positive queueing latency and
-    // track crystal drift while keeping inter-packet dt distortion <= 0.05%.
-    // Downward slew (measured_offset < offset): at most dt / 2000 (500 ppm).
+    // align multiple NoSync LiDARs onto the minimum host-latency envelope while
+    // keeping inter-packet dt distortion <= 0.1% (<= 5us on 5ms IMU intervals).
+    // Downward slew (measured_offset < offset): at most dt / 1000 (1000 ppm).
     // Upward slew (measured_offset > offset): at most dt / 10000 (100 ppm).
-    uint64_t max_down_slew_divisor = 2000ULL;
+    uint64_t max_down_slew_divisor = 1000ULL;
     uint64_t max_up_slew_divisor = 10000ULL;
   };
 

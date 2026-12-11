@@ -542,6 +542,90 @@ struct LidarOdomTestAccess {
                     "full voxel failed to replace oldest ghost point via FIFO rolling replacement");
             std::cout << "PASS voxel map aging: transient dynamic voxel evicted, aged full voxel refreshed via FIFO\n";
         }
+
+        // 4. Dual-MID360 bundle fusion (173 + 160) complements single-side walls while
+        // excluding 160's mounting origin (0.092, -0.333, 0) and chassis reflections in base_link.
+        {
+            lidarodom_m l;
+            Require(l.init(config), "init for dual-LiDAR bundle fusion test");
+            Require(l.options_.enable_aux_bundle_fusion, "mapping_m.yaml should enable dual-LiDAR bundle fusion");
+            l.imu_need_init_ = false;
+            ESKFD::Options noise;
+            l.eskf_.SetInitialConditions(noise, Vec3d::Zero(), Vec3d::Zero());
+            l.eskf_.SetInitialTime(1.0);
+            l.last_imu_ = std::make_shared<IMU>(1.0, Vec3d::Zero(), Vec3d(0.0, 0.0, 9.8));
+            l.TIL_ = SE3();
+            l.R_main_aux_ = Mat3d::Identity();
+            l.t_main_aux_ = Vec3d::Zero();
+            l.options_.surf_res = 0.08;
+            l.options_.sampling_rate = 1.0;
+            l.options_.min_number_neighbors = 8;
+            l.options_.max_number_neighbors = 12;
+            l.options_.min_num_residuals = 30;
+            l.options_.max_num_residuals = 200;
+            l.options_.size_voxel_map = 0.5;
+            l.options_.min_distance_points = 0.04;
+            l.options_.sparse_min_planarity = 0.05;
+            l.options_.map_update_translation_trigger = 0.0;
+            l.cloud_pub_options.enable_body_filter = true;
+            l.cloud_pub_options.enable_pre_registration_body_filter = true;
+            l.cloud_pub_options.body_filter_in_base_frame = true;
+
+            // Main LiDAR (173, -45deg) sees +x and +z walls; Aux LiDAR (160, +45deg) sees +y wall
+            // plus phantom points near 160's mounting origin (0.092, -0.333, 0).
+            std::vector<Vec3d> main_walls, aux_wall;
+            for (int a = -6; a <= 6; ++a) {
+                for (int b = -6; b <= 6; ++b) {
+                    main_walls.emplace_back(2.5, a * 0.1, b * 0.1);
+                    main_walls.emplace_back(a * 0.1, b * 0.1, 2.0);
+                    aux_wall.emplace_back(a * 0.1, 2.5, b * 0.1);
+                }
+            }
+
+            auto make_dual = [&](double begin, const Vec3d& disp) {
+                MeasureGroup m;
+                m.lidar_begin_time_ = begin;
+                m.lidar_end_time_ = begin + 0.04;
+                for (int i = 1; i <= 8; ++i)
+                    m.imu_.push_back(std::make_shared<IMU>(begin + i * 0.005, Vec3d::Zero(), Vec3d(0.0, 0.0, 9.8)));
+                for (const auto& w : main_walls) {
+                    point3D pt;
+                    pt.raw_point = w - disp;
+                    pt.timestamp = m.lidar_end_time_;
+                    m.lidar_.push_back(pt);
+                }
+                for (const auto& w : aux_wall) {
+                    point3D pt;
+                    pt.raw_point = w - disp;
+                    pt.timestamp = m.lidar_end_time_;
+                    m.aux_lidar_.push_back(pt);
+                }
+                // Aux near-origin points around 160's mount (0.092, -0.333, 0) in aft_mapped.
+                for (const Vec3d& p_aft : {Vec3d(0.092, -0.333, 0.0), Vec3d(0.12, -0.35, -0.10)}) {
+                    point3D pt;
+                    pt.raw_point = p_aft;
+                    pt.timestamp = m.lidar_end_time_;
+                    m.aux_lidar_.push_back(pt);
+                }
+                return m;
+            };
+
+            auto seed = make_dual(1.0, Vec3d::Zero());
+            l.ProcessMeasurements(seed);
+            for (const auto& kv : l.voxel_map) {
+                for (const auto& pt : kv.second.points) {
+                    const Vec3d p_base = l.T_aft_base_inv_ * pt;
+                    Require(!IsPointInsideBodyBox(p_base, l.cloud_pub_options),
+                            "aux 160 mount/chassis point leaked into voxel_map");
+                }
+            }
+            auto next = make_dual(1.04, Vec3d(0.03, -0.04, 0.02));
+            l.ProcessMeasurements(next);
+            // Without aux +y wall, geometry rank would be 5; fused dual-LiDAR achieves full rank 6.
+            Require(l.geometry_quality_.valid && l.geometry_quality_.rank == 6,
+                    "dual-LiDAR bundle fusion failed to achieve full rank-6 geometry");
+            std::cout << "PASS dual-MID360 bundle fusion: rank=6 full geometry achieved and 160 mount/chassis points filtered\n";
+        }
     }
 };
 
