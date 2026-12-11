@@ -208,9 +208,13 @@ int main(int argc, char **argv)
     auto pub_scan = node->create_publisher<sensor_msgs::msg::PointCloud2>(
         "/livox/scan", rclcpp::SensorDataQoS().keep_last(1));
 
+    const SE3 scan_T_aft_base_inv = lio->GetAftToBaseInv();
+    const zjloc::cloud_pub_m scan_filter_options = lio->GetCloudPubOptions();
+
     struct ScanPublishTask
     {
         zjloc::CloudPtr cloud;
+        SE3 pose;
         double time;
     };
 
@@ -244,17 +248,22 @@ int main(int argc, char **argv)
                 continue;
             }
 
+            zjloc::FilterOutputCloudInPlace(
+                *task.cloud, task.pose, scan_T_aft_base_inv, scan_filter_options);
+            zjloc::CloudPtr down = zjloc::DownsampleCloudHash64(
+                *task.cloud, scan_filter_options.space_down_sample);
+
             sensor_msgs::msg::PointCloud2 cloud_output;
-            pcl::toROSMsg(*task.cloud, cloud_output);
+            pcl::toROSMsg(*down, cloud_output);
             cloud_output.header.stamp = get_ros_time(task.time);
             cloud_output.header.frame_id = "odom";
             pub_scan->publish(cloud_output);
         } };
 
-    auto cloud_pub_func = std::function<bool(std::string & topic_name, zjloc::CloudPtr & cloud, double time)>(
-        [&](std::string &topic_name, zjloc::CloudPtr &cloud, double time)
+    auto async_scan_pub_func = std::function<bool(zjloc::CloudPtr && raw_cloud, const SE3 & pose, double time)>(
+        [&](zjloc::CloudPtr &&raw_cloud, const SE3 &pose, double time)
         {
-            if (topic_name != "laser" || pub_scan->get_subscription_count() == 0)
+            if (!raw_cloud || pub_scan->get_subscription_count() == 0)
             {
                 return true;
             }
@@ -265,7 +274,7 @@ int main(int argc, char **argv)
                 {
                     scan_publish_queue.pop_front();
                 }
-                scan_publish_queue.push_back({cloud, time});
+                scan_publish_queue.push_back({std::move(raw_cloud), pose, time});
             }
             scan_publish_queue_cv.notify_one();
             return true;
@@ -550,7 +559,8 @@ int main(int argc, char **argv)
 
     );
 
-    lio->setFunc(std::move(cloud_pub_func));
+    lio->SetHasScanSubscriber([&]() { return pub_scan->get_subscription_count() > 0; });
+    lio->SetAsyncScanPublisher(std::move(async_scan_pub_func));
     lio->setFunc(std::move(data_pub_func));
     if (scantext_enabled)
     {

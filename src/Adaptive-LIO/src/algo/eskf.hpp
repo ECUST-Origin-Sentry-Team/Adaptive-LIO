@@ -135,8 +135,11 @@ namespace zjloc
             }
         }
 
-        /// 使用IMU递推
+        /// 使用IMU递推（单点常值外推，保留兼容）
         bool Predict(const IMU &imu);
+
+        /// 使用区间两端IMU样本进行二阶中值积分，消除偏心大yaw高速旋转下的向心加速度相位滞后
+        bool PredictInterval(const IMU &prev_imu, const IMU &curr_imu);
 
         // R order: world position (m), prior right SO(3) innovation (rad).
         // Entries are variances/cross covariances, not standard deviations.
@@ -269,6 +272,86 @@ namespace zjloc
             !new_cov.allFinite()) return false;
         p_=new_p; v_=new_v; R_=new_r; cov_=new_cov;
         dx_=F*dx_; current_time_=imu.timestamp_;
+        return true;
+    }
+
+    template <typename S>
+    bool ESKF<S>::PredictInterval(const IMU &prev_imu, const IMU &curr_imu)
+    {
+        const double dt = curr_imu.timestamp_ - current_time_;
+        const double max_gap = options_.MaxImuGap();
+        if (!prev_imu.quality_.Usable() || !curr_imu.quality_.Usable() ||
+            !std::isfinite(prev_imu.timestamp_) || !std::isfinite(dt) ||
+            std::abs(prev_imu.timestamp_ - current_time_) > 1e-6 ||
+            !prev_imu.gyro_.allFinite() || !prev_imu.acce_.allFinite() ||
+            !curr_imu.gyro_.allFinite() || !curr_imu.acce_.allFinite() ||
+            !(options_.imu_dt_ > 0) || !(max_gap > 0) || dt <= 0 || dt > max_gap)
+            return false;
+
+        const VecT omega_mid =
+            S(0.5) * (prev_imu.gyro_.template cast<S>() + curr_imu.gyro_.template cast<S>()) - bg_;
+        const VecT f0 = prev_imu.acce_.template cast<S>() - ba_;
+        const VecT f1 = curr_imu.acce_.template cast<S>() - ba_;
+
+        const Mat3T r0 = R_.matrix();
+        const VecT phi = omega_mid * S(dt);
+        const SO3 dR = SO3::exp(phi);
+        const SO3 new_r = R_ * dR;
+        const Mat3T r1 = new_r.matrix();
+
+        const Mat3T phi_hat = SO3::hat(phi);
+        const S theta2 = phi.squaredNorm();
+        Mat3T Jr = Mat3T::Identity();
+        if (theta2 < S(1e-8)) {
+            Jr = Mat3T::Identity() - S(0.5) * phi_hat + (S(1.0) / S(6.0)) * phi_hat * phi_hat;
+        } else {
+            const S theta = std::sqrt(theta2);
+            Jr = Mat3T::Identity() -
+                 ((S(1.0) - std::cos(theta)) / theta2) * phi_hat +
+                 ((theta - std::sin(theta)) / (theta2 * theta)) * phi_hat * phi_hat;
+        }
+
+        const VecT a_mid = S(0.5) * (r0 * f0 + r1 * f1) + g_;
+        const VecT new_p = p_ + v_ * S(dt) + S(0.5) * a_mid * S(dt * dt);
+        const VecT new_v = v_ + a_mid * S(dt);
+
+        const Mat3T dR_inv = dR.inverse().matrix();
+        const Mat3T da_dtheta = -S(0.5) * (r0 * SO3::hat(f0) + r1 * SO3::hat(f1) * dR_inv);
+        const Mat3T da_dbg = S(0.5) * r1 * SO3::hat(f1) * Jr * S(dt);
+        const Mat3T da_dba = -S(0.5) * (r0 + r1);
+
+        Mat18T F = Mat18T::Identity();
+        F.template block<3, 3>(0, 3) = Mat3T::Identity() * S(dt);
+        F.template block<3, 3>(0, 6) = S(0.5) * da_dtheta * S(dt * dt);
+        F.template block<3, 3>(0, 9) = S(0.5) * da_dbg * S(dt * dt);
+        F.template block<3, 3>(0, 12) = S(0.5) * da_dba * S(dt * dt);
+        F.template block<3, 3>(0, 15) = S(0.5) * Mat3T::Identity() * S(dt * dt);
+        F.template block<3, 3>(3, 6) = da_dtheta * S(dt);
+        F.template block<3, 3>(3, 9) = da_dbg * S(dt);
+        F.template block<3, 3>(3, 12) = da_dba * S(dt);
+        F.template block<3, 3>(3, 15) = Mat3T::Identity() * S(dt);
+        F.template block<3, 3>(6, 6) = dR_inv;
+        F.template block<3, 3>(6, 9) = -Jr * S(dt);
+
+        const Vec3d accel_scale =
+            prev_imu.quality_.accel_noise_scale.cwiseMax(curr_imu.quality_.accel_noise_scale);
+        const Vec3d gyro_scale =
+            prev_imu.quality_.gyro_noise_scale.cwiseMax(curr_imu.quality_.gyro_noise_scale);
+        Mat18T noise_scale = Mat18T::Identity();
+        noise_scale.template block<3, 3>(3, 3) = accel_scale.cwiseSqrt().template cast<S>().asDiagonal();
+        noise_scale.template block<3, 3>(6, 6) = gyro_scale.cwiseSqrt().template cast<S>().asDiagonal();
+        Mat18T new_cov = F * cov_ * F.transpose() + noise_scale * Q_ * noise_scale * S(dt / options_.imu_dt_);
+        new_cov = ((new_cov + new_cov.transpose()) * S(0.5)).eval();
+        if (!new_p.allFinite() || !new_v.allFinite() || !new_r.matrix().allFinite() ||
+            !new_cov.allFinite())
+            return false;
+
+        p_ = new_p;
+        v_ = new_v;
+        R_ = new_r;
+        cov_ = new_cov;
+        dx_ = F * dx_;
+        current_time_ = curr_imu.timestamp_;
         return true;
     }
 

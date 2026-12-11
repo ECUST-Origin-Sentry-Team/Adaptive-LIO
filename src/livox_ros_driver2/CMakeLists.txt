@@ -127,6 +127,10 @@ rclcpp_components_register_node(${PROJECT_NAME}
 )
 
 if(BUILD_TESTING)
+  enable_testing()
+  add_executable(livox_device_clock_sync_test test/test_device_clock_sync.cpp)
+  target_include_directories(livox_device_clock_sync_test PRIVATE src)
+  add_test(NAME livox_device_clock_sync COMMAND livox_device_clock_sync_test)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # uncomment the line when a copyright and license is not present in all source files

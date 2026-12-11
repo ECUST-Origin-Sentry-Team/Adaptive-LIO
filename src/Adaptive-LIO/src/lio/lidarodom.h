@@ -8,6 +8,7 @@
 #include "algo/lidar_sampling.h"
 
 #include "algo/eskf.hpp"
+#include "algo/cloud_filter.h"
 #include "algo/imu_odom_predictor.h"
 #include "algo/match_quality.h"
 #include "algo/aux_time_crop.h"
@@ -29,8 +30,8 @@ namespace zjloc
      struct lioOptions_m
      {
           std::string lidar_covariance_mode="fixed";
-          double fixed_position_variance=0.01; // m^2, fixed-mode LiDAR translation observation variance
-          double fixed_rotation_variance=0.01; // rad^2, fixed-mode LiDAR rotation observation variance
+          double fixed_position_variance=0.001; // m^2 (sigma ~ 3.2cm), fixed-mode LiDAR translation observation variance
+          double fixed_rotation_variance=0.00025; // rad^2 (sigma ~ 0.9deg), fixed-mode LiDAR rotation observation variance
           GeometryOptions geometry;
           double match_max_translation=2.0; // metres, hard same-time innovation limit
           double match_max_rotation=1.0; // radians, hard same-time innovation limit
@@ -48,6 +49,19 @@ namespace zjloc
           double weight_alpha;
           double weight_neighborhood;
           double max_dist_to_plane_icp;
+          double huber_delta = 0.08; // Ceres Huber loss delta, synced with EvaluateLidarGeometry
+          bool enable_eskf_prior_in_ceres = true;
+          double ceres_prior_lidar_noise_std = 0.02; // m, scales ESKF prior against point-to-plane residuals
+          double ceres_prior_min_position_var = 1e-3; // m^2 floor to prevent double-counting with ESKF update
+          double ceres_prior_min_rotation_var = 2.5e-4; // rad^2 floor to prevent double-counting with ESKF update
+          bool enable_iterative_re_deskew = true;
+          double re_deskew_min_rotation_rad = 0.002;
+          double re_deskew_min_translation_m = 0.005;
+          bool enable_voxel_rolling_replace = true;
+          int voxel_replace_min_age_frames = 20;
+          int transient_voxel_max_points = 3;
+          int transient_voxel_max_age_frames = 30;
+          int max_voxel_age_frames = 600;
           int init_num_frames;
           int voxel_neighborhood;
           int max_number_neighbors;
@@ -85,22 +99,11 @@ namespace zjloc
           size_t lidar_queue_capacity = 200;
           size_t aux_lidar_queue_capacity = 200;
           size_t imu_queue_capacity = 20000;
+          ESKFD::Options eskf_options;
 
      };
 
-     struct cloud_pub_m
-     {
-          float max_z_filter = 1.5f;
-          float min_z_filter = -1.0f;
-          float space_down_sample = 0.01f;
-          bool enable_body_filter = false;
-          float body_filter_x_min = -0.5f;
-          float body_filter_x_max = 0.5f;
-          float body_filter_y_min = -0.5f;
-          float body_filter_y_max = 0.5f;
-          float body_filter_z_min = -1.0f;
-          float body_filter_z_max = 0.5f;
-     };
+     using cloud_pub_m = OutputCloudFilterOptions;
      
 
      class lidarodom_m
@@ -139,6 +142,10 @@ namespace zjloc
           void setFunc(std::function<bool(std::string &topic_name, CloudPtr &cloud, double time)> fun) { pub_cloud_to_ros = std::move(fun); }
           void setFunc(std::function<bool(std::string &topic_name, double time1, double time2)> fun) { pub_data_to_ros = std::move(fun); }
           void setFunc(std::function<bool(const CloudPtr &cloud, const SE3 &pose, double time)> fun) { pub_scantext_data = std::move(fun); }
+          void SetAsyncScanPublisher(std::function<bool(CloudPtr &&raw_cloud, const SE3 &pose, double time)> fun) { async_scan_publisher_ = std::move(fun); }
+          void SetHasScanSubscriber(std::function<bool()> fun) { has_scan_subscriber_ = std::move(fun); }
+          const SE3 &GetAftToBaseInv() const { return T_aft_base_inv_; }
+          const cloud_pub_m &GetCloudPubOptions() const { return cloud_pub_options; }
 
      private:
           struct RegistrationResult
@@ -162,6 +169,9 @@ namespace zjloc
 
           /// 对measures_中的点云去畸变
           void Undistort(std::vector<point3D> &points);
+
+          /// 判断 aft_mapped 坐标系下的点是否落在自车滤波盒内（默认变换到 base_link 判定）
+          bool IsPointInBodyBox(const Eigen::Vector3d &p_aft) const;
 
           std::vector<MeasureGroup> getMeasureMents();
 
@@ -189,7 +199,7 @@ namespace zjloc
 
           void poseEstimation(cloudFrame *p_frame, cloudFrame *p_frame_aux_publish_only);
 
-          bool optimize(cloudFrame *p_frame);
+          bool optimize(cloudFrame *p_frame, const ESKFD::Snapshot &prior);
 
           void lasermap_fov_segment();
 
@@ -228,6 +238,8 @@ namespace zjloc
           size_t aux_point_cursor_ = 0; // 辅助点云的索引
           StaticIMUInit imu_init_;    // IMU静止初始化
           SE3 TIL_;                   //   lidar 转换到 imu
+          SE3 T_aft_base_;            //   base_link 转换到 aft_mapped (IMU)
+          SE3 T_aft_base_inv_;        //   aft_mapped (IMU) 转换到 base_link
           MeasureGroup measures_;     // sync IMU and lidar scan
           bool imu_need_init_ = true; // 是否需要估计IMU初始零偏
           std::atomic<int> index_frame{1};
@@ -289,6 +301,9 @@ namespace zjloc
           std::function<bool(std::string &topic_name, double time1, double time2)> pub_data_to_ros;
           // Callback for ScanContext module (world cloud + world pose)
           std::function<bool(const CloudPtr &cloud, const SE3 &pose, double time)> pub_scantext_data;
+          // Async scan publication hook: receives raw world cloud + pose and filters/downsamples off the LIO thread
+          std::function<bool(CloudPtr &&raw_cloud, const SE3 &pose, double time)> async_scan_publisher_;
+          std::function<bool()> has_scan_subscriber_;
 
           pcl::PointCloud<pcl::PointXYZI>::Ptr points_world;
           bool has_last_map_maintenance_pose_ = false;

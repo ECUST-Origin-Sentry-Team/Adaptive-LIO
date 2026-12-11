@@ -105,6 +105,7 @@ void PubHandler::Uninit()
   } else {
     /* */
   }
+  device_clock_sync_.Reset();
 }
 
 void PubHandler::RequestExit() { is_quit_.store(true); }
@@ -174,8 +175,8 @@ void PubHandler::OnLivoxLidarPointCloudCallback(
       ImuData imu_data;
       imu_data.lidar_type = static_cast<uint8_t>(LidarProtoType::kLivoxLidarType);
       imu_data.handle = handle;
-      imu_data.time_stamp =
-        GetEthPacketTimestamp(data->time_type, data->timestamp, sizeof(data->timestamp));
+      imu_data.time_stamp = self->GetEthPacketTimestamp(
+        handle, data->time_type, data->timestamp, sizeof(data->timestamp));
       ExtParameterDetailed imu_extrinsic = {
         {0, 0, 0},
         {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
@@ -239,8 +240,8 @@ void PubHandler::OnLivoxLidarPointCloudCallback(
   packet.data_type = data->data_type;
   packet.point_num = data->dot_num;
   packet.point_interval = data->time_interval * 100 / data->dot_num;  // ns
-  packet.time_stamp =
-    GetEthPacketTimestamp(data->time_type, data->timestamp, sizeof(data->timestamp));
+  packet.time_stamp = self->GetEthPacketTimestamp(
+    handle, data->time_type, data->timestamp, sizeof(data->timestamp));
   uint32_t length = data->length - sizeof(LivoxLidarEthernetPacket) + 1;
   packet.raw_data.insert(packet.raw_data.end(), data->data, data->data + length);
   {
@@ -365,16 +366,23 @@ bool PubHandler::GetLidarId(LidarProtoType lidar_type, uint32_t handle, uint32_t
 }
 
 uint64_t PubHandler::GetEthPacketTimestamp(
-  uint8_t timestamp_type, uint8_t * time_stamp, uint8_t size)
+  uint32_t handle, uint8_t timestamp_type, uint8_t * time_stamp, uint8_t size)
 {
   LdsStamp time;
-  memcpy(time.stamp_bytes, time_stamp, size);
+  time.stamp = 0;
+  const uint8_t copy_size = std::min<uint8_t>(size, sizeof(time.stamp_bytes));
+  memcpy(time.stamp_bytes, time_stamp, copy_size);
 
   if (timestamp_type == kTimestampTypeGptpOrPtp || timestamp_type == kTimestampTypeGps) {
     return time.stamp;
   }
 
-  return std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  const uint64_t host_now_ns = static_cast<uint64_t>(
+    std::chrono::high_resolution_clock::now().time_since_epoch().count());
+  if (size < sizeof(time.stamp_bytes)) {
+    return host_now_ns;
+  }
+  return device_clock_sync_.MapTimestamp(handle, timestamp_type, time.stamp, host_now_ns);
 }
 
 /*******************************/

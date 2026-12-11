@@ -30,4 +30,31 @@ inline bool DeskewToEndImu(const Vec3d& raw, double stamp,
     result=end;
     return true;
 }
+
+// Distributes an end-pose correction (dp, dtheta) linearly across [t_begin, t_end]
+// while keeping the scan start continuous with the prior trajectory and matching
+// corrected_end exactly at the scan end. Used to re-evaluate DeskewToEndImu from
+// immutable raw_point/timestamp without double compensation.
+inline std::vector<NavStated> BuildCorrectedTrajectory(
+    const std::vector<NavStated>& prior_trajectory,
+    const SE3& prior_end,
+    const SE3& corrected_end) {
+    if (prior_trajectory.size() < 2 || !prior_end.matrix().allFinite() ||
+        !corrected_end.matrix().allFinite()) {
+        return prior_trajectory;
+    }
+    const double t0 = prior_trajectory.front().timestamp_;
+    const double t1 = prior_trajectory.back().timestamp_;
+    const double span = t1 - t0;
+    if (!(span > 0.0)) return prior_trajectory;
+    const Vec3d dp = corrected_end.translation() - prior_end.translation();
+    const Vec3d dtheta = (prior_end.so3().inverse() * corrected_end.so3()).log();
+    std::vector<NavStated> corrected = prior_trajectory;
+    for (auto& state : corrected) {
+        const double s = std::clamp((state.timestamp_ - t0) / span, 0.0, 1.0);
+        state.p_ += s * dp;
+        state.R_ = state.R_ * SO3::exp(s * dtheta);
+    }
+    return corrected;
+}
 } // namespace zjloc

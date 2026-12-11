@@ -16,9 +16,10 @@ struct LioStateUpdate {
     bool has_lidar_correction = false;
 };
 
-// One integration convention for both filters: use the right-end sample.
-// For a LiDAR boundary inside a raw interval, interpolate the endpoint sample.
-// A subsequent interval starts at the posterior time, never at the raw left time.
+// One midpoint integration convention for both inner and outer filters:
+// interpolate both endpoints of [from, to] inside the raw bracket [left, right]
+// and integrate via ESKF::PredictInterval. A subsequent interval starts at the
+// posterior time, never at the raw left time, guaranteeing inner/outer replay equality.
 inline bool PropagateInterval(ESKFD& filter, const IMU& left, const IMU& right, double to) {
     const double from = filter.GetNominalState().timestamp_;
     const double max_gap = filter.MaxImuGap();
@@ -28,10 +29,19 @@ inline bool PropagateInterval(ESKFD& filter, const IMU& left, const IMU& right, 
         !left.quality_.Usable() || !right.quality_.Usable() ||
         !left.gyro_.allFinite() || !left.acce_.allFinite() ||
         !right.gyro_.allFinite() || !right.acce_.allFinite()) return false;
-    const double alpha=std::clamp((to-left.timestamp_)/(right.timestamp_-left.timestamp_),0.0,1.0);
-    IMU endpoint(to,(1-alpha)*left.gyro_+alpha*right.gyro_,(1-alpha)*left.acce_+alpha*right.acce_);
-    endpoint.quality_=MergeImuQuality(left.quality_,right.quality_);
-    return filter.Predict(endpoint);
+    const double span = right.timestamp_ - left.timestamp_;
+    const double alpha_from = std::clamp((from - left.timestamp_) / span, 0.0, 1.0);
+    const double alpha_to = std::clamp((to - left.timestamp_) / span, 0.0, 1.0);
+    const auto merged_quality = MergeImuQuality(left.quality_, right.quality_);
+    IMU start(from,
+              (1.0 - alpha_from) * left.gyro_ + alpha_from * right.gyro_,
+              (1.0 - alpha_from) * left.acce_ + alpha_from * right.acce_);
+    start.quality_ = merged_quality;
+    IMU endpoint(to,
+                 (1.0 - alpha_to) * left.gyro_ + alpha_to * right.gyro_,
+                 (1.0 - alpha_to) * left.acce_ + alpha_to * right.acce_);
+    endpoint.quality_ = merged_quality;
+    return filter.PredictInterval(start, endpoint);
 }
 
 // Single-owner core. Call only from the propagation worker (or a test thread).

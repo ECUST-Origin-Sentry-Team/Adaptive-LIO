@@ -1,10 +1,6 @@
 #include "common/config.hpp"
 #include "lidarodom.h"
 #include <glog/logging.h>
-#include <pcl/filters/crop_box.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/common/io.h>
-#include <pcl/filters/passthrough.h>
 #include <ceres/ceres.h>
 #include <ceres/manifold.h>
 #include <ceres/rotation.h>
@@ -135,6 +131,19 @@ namespace zjloc
                 OPTION_CLAUSE(odometry_node, options_, diagnostic_stride, int);
                 OPTION_CLAUSE(odometry_node, options_, ceres_max_inner_iterations, int);
                 OPTION_CLAUSE(odometry_node, options_, ceres_num_threads, int);
+                OPTION_CLAUSE(odometry_node, options_, huber_delta, double);
+                OPTION_CLAUSE(odometry_node, options_, enable_eskf_prior_in_ceres, bool);
+                OPTION_CLAUSE(odometry_node, options_, ceres_prior_lidar_noise_std, double);
+                OPTION_CLAUSE(odometry_node, options_, ceres_prior_min_position_var, double);
+                OPTION_CLAUSE(odometry_node, options_, ceres_prior_min_rotation_var, double);
+                OPTION_CLAUSE(odometry_node, options_, enable_iterative_re_deskew, bool);
+                OPTION_CLAUSE(odometry_node, options_, re_deskew_min_rotation_rad, double);
+                OPTION_CLAUSE(odometry_node, options_, re_deskew_min_translation_m, double);
+                OPTION_CLAUSE(odometry_node, options_, enable_voxel_rolling_replace, bool);
+                OPTION_CLAUSE(odometry_node, options_, voxel_replace_min_age_frames, int);
+                OPTION_CLAUSE(odometry_node, options_, transient_voxel_max_points, int);
+                OPTION_CLAUSE(odometry_node, options_, transient_voxel_max_age_frames, int);
+                OPTION_CLAUSE(odometry_node, options_, max_voxel_age_frames, int);
                 auto geometry=odometry_node["geometry"];
                 if(geometry) {
                     if(geometry["reference_length_m"]) options_.geometry.reference_length=geometry["reference_length_m"].as<double>();
@@ -146,6 +155,14 @@ namespace zjloc
                 if ((options_.lidar_covariance_mode!="fixed" && options_.lidar_covariance_mode!="adaptive") ||
                     !std::isfinite(options_.fixed_position_variance) || options_.fixed_position_variance<=0 ||
                     !std::isfinite(options_.fixed_rotation_variance) || options_.fixed_rotation_variance<=0 ||
+                    !std::isfinite(options_.huber_delta) || options_.huber_delta<=0 ||
+                    !std::isfinite(options_.ceres_prior_lidar_noise_std) || options_.ceres_prior_lidar_noise_std<=0 ||
+                    !std::isfinite(options_.ceres_prior_min_position_var) || options_.ceres_prior_min_position_var<0 ||
+                    !std::isfinite(options_.ceres_prior_min_rotation_var) || options_.ceres_prior_min_rotation_var<0 ||
+                    !std::isfinite(options_.re_deskew_min_rotation_rad) || options_.re_deskew_min_rotation_rad<0 ||
+                    !std::isfinite(options_.re_deskew_min_translation_m) || options_.re_deskew_min_translation_m<0 ||
+                    options_.voxel_replace_min_age_frames<0 || options_.transient_voxel_max_points<0 ||
+                    options_.transient_voxel_max_age_frames<0 || options_.max_voxel_age_frames<0 ||
                     !options_.geometry.Valid() || !std::isfinite(options_.match_max_translation) || options_.match_max_translation<=0 ||
                     !std::isfinite(options_.match_max_rotation) || options_.match_max_rotation<=0 || options_.match_max_rotation>=M_PI ||
                     options_.max_consecutive_rejections<0 || !std::isfinite(options_.max_uncorrected_seconds) || options_.max_uncorrected_seconds<0 ||
@@ -158,6 +175,24 @@ namespace zjloc
                      throw std::runtime_error("Invalid LiDAR covariance/geometry/matching options");
                 if(options_.lidar_covariance_mode=="adaptive") LOG(WARNING)<<"adaptive R is experimental and requires independent calibration";
 
+          }
+          if (node["eskf"])
+          {
+               auto eskf_node = node["eskf"];
+               if (eskf_node["gyro_var"]) options_.eskf_options.gyro_var_ = eskf_node["gyro_var"].as<double>();
+               if (eskf_node["acce_var"]) options_.eskf_options.acce_var_ = eskf_node["acce_var"].as<double>();
+               if (eskf_node["bias_gyro_var"]) options_.eskf_options.bias_gyro_var_ = eskf_node["bias_gyro_var"].as<double>();
+               if (eskf_node["bias_acce_var"]) options_.eskf_options.bias_acce_var_ = eskf_node["bias_acce_var"].as<double>();
+               if (eskf_node["update_bias_gyro"]) options_.eskf_options.update_bias_gyro_ = eskf_node["update_bias_gyro"].as<bool>();
+               if (eskf_node["update_bias_acce"]) options_.eskf_options.update_bias_acce_ = eskf_node["update_bias_acce"].as<bool>();
+               if (eskf_node["update_gravity"]) options_.eskf_options.update_gravity_ = eskf_node["update_gravity"].as<bool>();
+               if (!std::isfinite(options_.eskf_options.gyro_var_) || options_.eskf_options.gyro_var_ < 0.0 ||
+                   !std::isfinite(options_.eskf_options.acce_var_) || options_.eskf_options.acce_var_ < 0.0 ||
+                   !std::isfinite(options_.eskf_options.bias_gyro_var_) || options_.eskf_options.bias_gyro_var_ < 0.0 ||
+                   !std::isfinite(options_.eskf_options.bias_acce_var_) || options_.eskf_options.bias_acce_var_ < 0.0)
+               {
+                    throw std::runtime_error("Invalid eskf noise variance options");
+               }
           }
           if (node["imu_quality"] && node["imu_quality"]["max_gap_seconds"])
           {
@@ -174,6 +209,8 @@ namespace zjloc
                OPTION_CLAUSE(pub_node, cloud_pub_options, min_z_filter, float);
                OPTION_CLAUSE(pub_node, cloud_pub_options, space_down_sample, float);
                OPTION_CLAUSE(pub_node, cloud_pub_options, enable_body_filter, bool);
+               OPTION_CLAUSE(pub_node, cloud_pub_options, enable_pre_registration_body_filter, bool);
+               OPTION_CLAUSE(pub_node, cloud_pub_options, body_filter_in_base_frame, bool);
                OPTION_CLAUSE(pub_node, cloud_pub_options, body_filter_x_min, float);
                OPTION_CLAUSE(pub_node, cloud_pub_options, body_filter_x_max, float);
                OPTION_CLAUSE(pub_node, cloud_pub_options, body_filter_y_min, float);
@@ -214,6 +251,22 @@ namespace zjloc
                match_max_innovation_score_=yaml["odometry"]["match_max_innovation_score"].as<double>();
           if (!std::isfinite(match_max_innovation_score_) || match_max_innovation_score_<=0)
                throw std::runtime_error("match_max_innovation_score must be positive");
+          if (yaml["common"] && yaml["common"]["fusion_aft_to_base_xyzrpy"])
+          {
+               auto arr = yaml["common"]["fusion_aft_to_base_xyzrpy"].as<std::vector<double>>();
+               if (arr.size() == 6)
+               {
+                    const Eigen::Matrix3d R_ab = RpyToMatrixRad(arr[3], arr[4], arr[5]);
+                    const Eigen::Vector3d t_ab(arr[0], arr[1], arr[2]);
+                    T_aft_base_ = SafeSE3(Eigen::Quaterniond(R_ab), t_ab);
+                    T_aft_base_inv_ = T_aft_base_.inverse();
+               }
+          }
+          else
+          {
+               T_aft_base_ = SE3();
+               T_aft_base_inv_ = SE3();
+          }
           if (yaml["aux_lidar"])
           {
                auto aux_node = yaml["aux_lidar"];
@@ -490,7 +543,7 @@ namespace zjloc
           }
 
           bool optimized = false;
-          zjloc::common::Timer::Evaluate([&]() { optimized = optimize(p_frame); }, "optimize");
+          zjloc::common::Timer::Evaluate([&]() { optimized = optimize(p_frame, prior); }, "optimize");
           if (!optimized)
           {
                reg.reason = match_quality_.reason;
@@ -684,18 +737,53 @@ namespace zjloc
                consecutive_rejections_ = 0;
                last_accepted_lidar_stamp_ = meas.lidar_end_time_;
                has_lidar_correction_ = has_lidar_correction_ || !reg.seed;
-               RegisterCommittedPoints(posterior.nav.GetSE3(), p_frame->point_surf);
           }
           else
           {
                ++consecutive_rejections_;
           }
 
-          // Value snapshot leaves the LIO thread before expensive map/cloud work.
+          // Value snapshot leaves the LIO thread before expensive re-deskew/map/cloud work.
           if (state_callback_)
           {
                state_callback_({posterior, ++state_sequence_,
                                 last_accepted_lidar_stamp_, gyro_measurement_variance_, has_lidar_correction_});
+          }
+
+          if (reg.accepted)
+          {
+               if (!reg.seed && options_.enable_iterative_re_deskew && imu_states_.size() >= 2)
+               {
+                    const SE3 prior_end = prior.nav.GetSE3();
+                    const SE3 post_end = posterior.nav.GetSE3();
+                    const double dp_post = (post_end.translation() - prior_end.translation()).norm();
+                    const double dr_post = (prior_end.so3().inverse() * post_end.so3()).log().norm();
+                    if (dp_post >= options_.re_deskew_min_translation_m ||
+                        dr_post >= options_.re_deskew_min_rotation_rad)
+                    {
+                         const auto refined_traj = BuildCorrectedTrajectory(imu_states_, prior_end, post_end);
+                         for (auto &pt : p_frame->point_surf)
+                         {
+                              Vec3d refined_end;
+                              if (DeskewToEndImu(pt.raw_point, pt.timestamp, refined_traj, TIL_, post_end, refined_end))
+                              {
+                                   pt.end_point = refined_end;
+                              }
+                         }
+                         if (p_frame_aux_publish_only)
+                         {
+                              for (auto &pt : p_frame_aux_publish_only->point_surf)
+                              {
+                                   Vec3d refined_end;
+                                   if (DeskewToEndImu(pt.raw_point, pt.timestamp, refined_traj, TIL_, post_end, refined_end))
+                                   {
+                                        pt.end_point = refined_end;
+                                   }
+                              }
+                         }
+                    }
+               }
+               RegisterCommittedPoints(posterior.nav.GetSE3(), p_frame->point_surf);
           }
 
           const double match_ms = std::chrono::duration<double, std::milli>(
@@ -791,12 +879,33 @@ namespace zjloc
           }
      }
 
-     bool lidarodom_m::optimize(cloudFrame *p_frame)
+     bool lidarodom_m::optimize(cloudFrame *p_frame, const ESKFD::Snapshot &prior)
      {
           // Candidate is frame-local; persistent caches are committed only after gating.
           auto& candidate = *p_frame->p_state;
           Eigen::Quaterniond end_quat(candidate.rotation);
           Eigen::Vector3d end_t(candidate.translation);
+          const SE3 prior_pose = prior.nav.GetSE3();
+          bool use_prior_factor = options_.enable_eskf_prior_in_ceres && ESKFD::ValidSnapshot(prior);
+          Mat6d prior_sqrt_info = Mat6d::Zero();
+          if (use_prior_factor) {
+               Mat6d P_pose = Mat6d::Zero();
+               P_pose.topLeftCorner<3, 3>() = prior.covariance.block<3, 3>(0, 0);
+               P_pose.topRightCorner<3, 3>() = prior.covariance.block<3, 3>(0, 6);
+               P_pose.bottomLeftCorner<3, 3>() = prior.covariance.block<3, 3>(6, 0);
+               P_pose.bottomRightCorner<3, 3>() = prior.covariance.block<3, 3>(6, 6);
+               P_pose = 0.5 * (P_pose + P_pose.transpose());
+               P_pose.topLeftCorner<3, 3>().diagonal().array() += options_.ceres_prior_min_position_var;
+               P_pose.bottomRightCorner<3, 3>().diagonal().array() += options_.ceres_prior_min_rotation_var;
+               Eigen::SelfAdjointEigenSolver<Mat6d> es(P_pose);
+               if (es.info() == Eigen::Success && es.eigenvalues().minCoeff() > 1e-12) {
+                    const Vec6d inv_sqrt_eigs =
+                        es.eigenvalues().cwiseSqrt().cwiseInverse() * options_.ceres_prior_lidar_noise_std;
+                    prior_sqrt_info = inv_sqrt_eigs.asDiagonal() * es.eigenvectors().transpose();
+               } else {
+                    use_prior_factor = false;
+               }
+          }
           std::vector<point3D> keypoints;
           grid_sampling(p_frame->point_surf, keypoints, options_.sampling_rate * options_.surf_res);
           std::mt19937_64 rng(0); // reproducible selection, independent of previous rejected frames
@@ -814,10 +923,17 @@ namespace zjloc
                ceres::Problem problem;
                problem.AddParameterBlock(end_quat.coeffs().data(), 4, new ceres::EigenQuaternionManifold);
                problem.AddParameterBlock(end_t.data(), 3);
-               auto* loss = factors.empty() ? nullptr : new ceres::HuberLoss(kLidarHuberDelta);
+               auto* loss = factors.empty() ? nullptr : new ceres::HuberLoss(options_.huber_delta);
                for (auto* factor : factors)
                     problem.AddResidualBlock(factor, loss, end_t.data(), end_quat.coeffs().data());
                if (match_quality_.residuals < options_.min_num_residuals) {match_quality_.reason="insufficient_support";return false;}
+               if (use_prior_factor) {
+                    problem.AddResidualBlock(
+                        CT_ICP::SE3PriorFunctor::Create(prior_pose.translation(),
+                                                        prior_pose.unit_quaternion(),
+                                                        prior_sqrt_info),
+                        nullptr, end_t.data(), end_quat.coeffs().data());
+               }
                const Eigen::Vector3d old_t=end_t;
                const Eigen::Quaterniond old_q=end_quat;
                ceres::Solver::Summary summary;
@@ -829,12 +945,31 @@ namespace zjloc
                end_quat.normalize();
                candidate.rotation=end_quat;
                candidate.translation=end_t;
-               if ((end_t-old_t).norm()<options_.thres_translation_norm &&
-                   AngularDistance(end_quat,old_q)<options_.thres_orientation_norm) break;
+               const bool converged =
+                   (end_t-old_t).norm()<options_.thres_translation_norm &&
+                   AngularDistance(end_quat,old_q)<options_.thres_orientation_norm;
+               if (!converged && iter + 1 < options_.max_num_iteration &&
+                   options_.enable_iterative_re_deskew && imu_states_.size() >= 2) {
+                    const SE3 opt_pose(end_quat, end_t);
+                    const double dp_prior = (opt_pose.translation() - prior_pose.translation()).norm();
+                    const double dr_prior = (prior_pose.so3().inverse() * opt_pose.so3()).log().norm();
+                    if (dp_prior >= options_.re_deskew_min_translation_m ||
+                        dr_prior >= options_.re_deskew_min_rotation_rad) {
+                         const auto refined_traj = BuildCorrectedTrajectory(imu_states_, prior_pose, opt_pose);
+                         for (auto& kp : keypoints) {
+                              Vec3d refined_end;
+                              if (DeskewToEndImu(kp.raw_point, kp.timestamp, refined_traj, TIL_, opt_pose, refined_end)) {
+                                   kp.end_point = refined_end;
+                              }
+                         }
+                    }
+               }
+               if (converged) break;
           }
           common::Timer::Evaluate([&] {
                geometry_quality_=EvaluateLidarGeometry(final_correspondences_,candidate.rotation.toRotationMatrix(),
-                                                      candidate.translation,options_.geometry.reference_length);
+                                                      candidate.translation,options_.geometry.reference_length,
+                                                      options_.huber_delta);
           }, "geometry_diagnostic");
           match_quality_.usable=options_.max_num_iteration>0 && geometry_quality_.valid;
           return match_quality_.usable;
@@ -1129,14 +1264,22 @@ namespace zjloc
                                      int min_num_points)
      {
           const voxel key = voxel::coordinates(point, voxel_size);
+          const int cur_frame = index_frame.load();
+          const double min_dist_sq = min_distance_points * min_distance_points;
 
           voxelHashMap::iterator search = map.find(key);
 
           if (search != map.end())
           {
                auto &voxel_block = (search.value());
+               const int prev_touched = voxel_block.last_touched_frame;
+               voxel_block.Touch(cur_frame);
 
-               if (!voxel_block.IsFull())
+               const bool can_add = !voxel_block.IsFull();
+               const bool can_replace =
+                   !can_add && options_.enable_voxel_rolling_replace &&
+                   (cur_frame - prev_touched) >= options_.voxel_replace_min_age_frames;
+               if (can_add || can_replace)
                {
                     double sq_dist_min_to_points = 10 * voxel_size * voxel_size;
                     for (int i(0); i < voxel_block.NumPoints(); ++i)
@@ -1148,11 +1291,18 @@ namespace zjloc
                               sq_dist_min_to_points = sq_dist;
                          }
                     }
-                    if (sq_dist_min_to_points > (min_distance_points * min_distance_points))
+                    if (sq_dist_min_to_points > min_dist_sq)
                     {
-                         if (min_num_points <= 0 || voxel_block.NumPoints() >= min_num_points)
+                         if (can_add)
                          {
-                              voxel_block.AddPoint(point);
+                              if (min_num_points <= 0 || voxel_block.NumPoints() >= min_num_points)
+                              {
+                                   voxel_block.AddPoint(point, cur_frame);
+                              }
+                         }
+                         else
+                         {
+                              voxel_block.ReplaceOldest(point, cur_frame);
                          }
                     }
                }
@@ -1162,7 +1312,7 @@ namespace zjloc
                if (min_num_points <= 0)
                {
                     voxelBlock block(max_num_points_in_voxel);
-                    block.AddPoint(point);
+                    block.AddPoint(point, cur_frame);
                     map[key] = std::move(block);
                }
           }
@@ -1172,10 +1322,20 @@ namespace zjloc
                                        bool update_map, int min_num_points)
      {
           //   only surf
-          const size_t aux_point_count = p_frame_aux_publish_only == nullptr
-                                             ? 0
-                                             : p_frame_aux_publish_only->point_surf.size();
-          points_world->points.reserve(p_frame->point_surf.size() + aux_point_count);
+          const bool need_scantext = static_cast<bool>(pub_scantext_data);
+          const bool need_async_scan =
+              async_scan_publisher_ && (!has_scan_subscriber_ || has_scan_subscriber_());
+          const bool need_legacy_scan = !async_scan_publisher_ && static_cast<bool>(pub_cloud_to_ros);
+          const bool need_points_world = need_scantext || need_async_scan || need_legacy_scan;
+
+          if (need_points_world)
+          {
+               const size_t aux_point_count = p_frame_aux_publish_only == nullptr
+                                                  ? 0
+                                                  : p_frame_aux_publish_only->point_surf.size();
+               points_world->points.reserve(p_frame->point_surf.size() + aux_point_count);
+          }
+
           for (auto &point : p_frame->point_surf)
           {
                if (update_map)
@@ -1183,68 +1343,52 @@ namespace zjloc
                     addPointToMap(voxel_map, point.point,
                                   options_.size_voxel_map, options_.max_num_points_in_voxel,
                                   options_.min_distance_points, min_num_points);
-
                }
-               auto &p = points_world->points.emplace_back();
-               p.x = point.point.x();
-               p.y = point.point.y();
-               p.z = point.point.z();
-               p.intensity = point.intensity;
+               if (need_points_world)
+               {
+                    auto &p = points_world->points.emplace_back();
+                    p.x = point.point.x();
+                    p.y = point.point.y();
+                    p.z = point.point.z();
+                    p.intensity = point.intensity;
+               }
           }
-          common::Timer::Evaluate([&] {
-               publishFrameProducts(SafeSE3(current_state->rotation, current_state->translation),
-                                    p_frame->time_frame_end, p_frame_aux_publish_only);
-          }, "cloud_products");
-          points_world->clear();
+          if (need_points_world)
+          {
+               common::Timer::Evaluate([&] {
+                    publishFrameProducts(SafeSE3(current_state->rotation, current_state->translation),
+                                         p_frame->time_frame_end, p_frame_aux_publish_only);
+               }, "cloud_products");
+               points_world->clear();
+          }
      }
 
      void lidarodom_m::publishFrameProducts(const SE3 &pose_of_lo, double stamp,
                                             const cloudFrame *p_frame_aux_publish_only)
      {
-          auto filter_output_cloud = [&]()
+          const bool need_scantext = static_cast<bool>(pub_scantext_data);
+          const bool need_async_scan =
+              async_scan_publisher_ && (!has_scan_subscriber_ || has_scan_subscriber_());
+          const bool need_legacy_scan = !async_scan_publisher_ && static_cast<bool>(pub_cloud_to_ros);
+          if (!need_scantext && !need_async_scan && !need_legacy_scan)
           {
-               pcl::PassThrough<pcl::PointXYZI> pass;
-               pass.setInputCloud(points_world);
-               pass.setFilterFieldName("z");
-               pass.setFilterLimits(cloud_pub_options.min_z_filter, cloud_pub_options.max_z_filter);
-               pass.filter(*points_world);
-
-               if (cloud_pub_options.enable_body_filter)
-               {
-                    const Eigen::Matrix3d body_to_world_rot = pose_of_lo.rotationMatrix();
-                    const Eigen::Matrix3f world_to_body_rot = body_to_world_rot.transpose().cast<float>();
-                    const Eigen::Vector3f world_to_body_trans =
-                        (-body_to_world_rot.transpose() * pose_of_lo.translation()).cast<float>();
-
-                    Eigen::Affine3f world_to_body = Eigen::Affine3f::Identity();
-                    world_to_body.linear() = world_to_body_rot;
-                    world_to_body.translation() = world_to_body_trans;
-
-                    pcl::CropBox<pcl::PointXYZI> crop;
-                    crop.setInputCloud(points_world);
-                    crop.setTransform(world_to_body);
-                    crop.setMin(Eigen::Vector4f(cloud_pub_options.body_filter_x_min,
-                                                cloud_pub_options.body_filter_y_min,
-                                                cloud_pub_options.body_filter_z_min,
-                                                1.0f));
-                    crop.setMax(Eigen::Vector4f(cloud_pub_options.body_filter_x_max,
-                                                cloud_pub_options.body_filter_y_max,
-                                                cloud_pub_options.body_filter_z_max,
-                                                1.0f));
-                    crop.setNegative(true);
-                    crop.filter(*points_world);
-               }
-          };
+               return;
+          }
 
           // Keep ScanContext on the main LIO cloud in non-fusion mode. The
           // auxiliary frame is appended only after this callback, so disabling
           // bundle fusion means exactly "publish only" for the auxiliary points.
           bool main_cloud_already_filtered = false;
-          if (pub_scantext_data)
+          if (need_scantext)
           {
-               filter_output_cloud();
+               FilterOutputCloudInPlace(*points_world, pose_of_lo, T_aft_base_inv_, cloud_pub_options);
                main_cloud_already_filtered = true;
                pub_scantext_data(points_world, pose_of_lo, stamp);
+          }
+
+          if (!need_async_scan && !need_legacy_scan)
+          {
+               return;
           }
 
           const bool has_aux_publish_points =
@@ -1261,34 +1405,39 @@ namespace zjloc
                }
           }
 
+          if (need_async_scan)
+          {
+               // Move raw world cloud off the LIO thread; background worker runs
+               // z/body filtering, 64-bit hash voxel downsampling, and ROS2 publish.
+               CloudPtr outgoing;
+               outgoing.swap(points_world);
+               points_world.reset(new pcl::PointCloud<pcl::PointXYZI>());
+               points_world->points.reserve(20000);
+               async_scan_publisher_(std::move(outgoing), pose_of_lo, stamp);
+               return;
+          }
+
           if (!main_cloud_already_filtered || has_aux_publish_points)
           {
                // If ScanContext already filtered the main cloud, applying these
                // filters again handles only the newly appended auxiliary points.
-               filter_output_cloud();
+               FilterOutputCloudInPlace(*points_world, pose_of_lo, T_aft_base_inv_, cloud_pub_options);
           }
 
-          CloudPtr down(new pcl::PointCloud<pcl::PointXYZI>);
-          pcl::VoxelGrid<pcl::PointXYZI> vg;
-          vg.setInputCloud(points_world);
-          vg.setLeafSize(cloud_pub_options.space_down_sample,
-                         cloud_pub_options.space_down_sample,
-                         cloud_pub_options.space_down_sample);
-          vg.filter(*down);
-
+          CloudPtr down = DownsampleCloudHash64(*points_world, cloud_pub_options.space_down_sample);
           if (pub_cloud_to_ros)
           {
                std::string laser_topic = "laser";
                pub_cloud_to_ros(laser_topic, down, stamp);
           }
-
      }
 
      void lidarodom_m::lasermap_fov_segment()
      {
           //   use predict pose here
-          Eigen::Vector3d location = current_state->translation;
+          const Eigen::Vector3d location = current_state->translation;
           const double max_distance_sq = options_.max_distance * options_.max_distance;
+          const int cur_frame = index_frame.load();
           std::vector<voxel> voxels_to_erase;
           voxels_to_erase.reserve(voxel_map.size() / 8 + 1);
           for (const auto &pair : voxel_map)
@@ -1300,7 +1449,17 @@ namespace zjloc
                }
 
                const Eigen::Vector3d &pt = pair.second.points.front();
-               if ((pt - location).squaredNorm() > max_distance_sq)
+               const int age = cur_frame - pair.second.last_touched_frame;
+               const bool too_far = (pt - location).squaredNorm() > max_distance_sq;
+               const bool stale_transient =
+                   options_.transient_voxel_max_points > 0 &&
+                   options_.transient_voxel_max_age_frames > 0 &&
+                   pair.second.NumPoints() <= options_.transient_voxel_max_points &&
+                   age > options_.transient_voxel_max_age_frames;
+               const bool too_old =
+                   options_.max_voxel_age_frames > 0 &&
+                   age > options_.max_voxel_age_frames;
+               if (too_far || stale_transient || too_old)
                {
                     voxels_to_erase.push_back(pair.first);
                }
@@ -1310,7 +1469,14 @@ namespace zjloc
           {
                voxel_map.erase(vox);
           }
+     }
 
+     bool lidarodom_m::IsPointInBodyBox(const Eigen::Vector3d &p_aft) const
+     {
+          const Eigen::Vector3d p_ref = cloud_pub_options.body_filter_in_base_frame
+                                            ? (T_aft_base_inv_ * p_aft)
+                                            : p_aft;
+          return IsPointInsideBodyBox(p_ref, cloud_pub_options);
      }
 
      cloudFrame *lidarodom_m::buildFrame(std::vector<point3D> &const_surf, state *cur_state,
@@ -1318,6 +1484,13 @@ namespace zjloc
      {
           std::vector<point3D> frame_surf = std::move(const_surf);
           Undistort(frame_surf);
+          if (cloud_pub_options.enable_body_filter && cloud_pub_options.enable_pre_registration_body_filter)
+          {
+               frame_surf.erase(
+                   std::remove_if(frame_surf.begin(), frame_surf.end(),
+                                  [&](const point3D &p) { return IsPointInBodyBox(p.end_point); }),
+                   frame_surf.end());
+          }
           for (auto& point : frame_surf)
                transformPoint(point, cur_state->rotation, cur_state->translation);
 
@@ -1511,7 +1684,7 @@ namespace zjloc
                     return;
                }
 
-               zjloc::ESKFD::Options options;
+               zjloc::ESKFD::Options options = options_.eskf_options;
                options.max_imu_gap_ = options_.max_imu_gap_s;
                eskf_.SetInitialConditions(options, imu_init_.GetInitBg(), imu_init_.GetInitBa(),
                                           imu_init_.GetGravity(), imu_init_.GetInitR());
