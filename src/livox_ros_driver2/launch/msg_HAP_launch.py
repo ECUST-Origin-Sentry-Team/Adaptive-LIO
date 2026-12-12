@@ -17,7 +17,7 @@ cmdline_bd_code = 'livox0000000001'
 cur_path = os.path.split(os.path.realpath(__file__))[0] + '/'
 cur_config_path = cur_path + '../config'
 rviz_config_path = os.path.join(cur_config_path, 'livox_lidar.rviz')
-user_config_path = os.path.join(cur_config_path, 'HAP_config.json')
+user_config_path = os.path.join(cur_config_path, 'mixed_HAP_MID360_config.json')
 ################### user configure parameters for ros2 end #####################
 
 livox_ros2_params = [

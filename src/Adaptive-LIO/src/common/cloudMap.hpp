@@ -69,18 +69,35 @@ struct voxelBlock
      explicit voxelBlock(int num_points_ = 20) : num_points(num_points_) { points.reserve(num_points_); }
 
      std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d>> points;
+     int last_touched_frame = 0;
+     size_t replace_cursor = 0;
 
-     bool IsFull() const { return num_points == points.size(); }
+     bool IsFull() const { return static_cast<size_t>(num_points) <= points.size(); }
 
-     void AddPoint(const Eigen::Vector3d &point)
+     void AddPoint(const Eigen::Vector3d &point, int frame_id = 0)
      {
-          assert(num_points > points.size());
+          assert(static_cast<size_t>(num_points) > points.size());
           points.push_back(point);
+          last_touched_frame = frame_id;
      }
 
-     inline int NumPoints() const { return points.size(); }
+     void ReplaceOldest(const Eigen::Vector3d &point, int frame_id)
+     {
+          if (points.empty())
+          {
+               return;
+          }
+          const size_t idx = replace_cursor % points.size();
+          points[idx] = point;
+          replace_cursor = (idx + 1) % points.size();
+          last_touched_frame = frame_id;
+     }
 
-     inline int Capacity() { return num_points; }
+     void Touch(int frame_id) { last_touched_frame = frame_id; }
+
+     inline int NumPoints() const { return static_cast<int>(points.size()); }
+
+     inline int Capacity() const { return num_points; }
 
 private:
      int num_points;

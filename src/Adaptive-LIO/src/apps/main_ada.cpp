@@ -208,9 +208,13 @@ int main(int argc, char **argv)
     auto pub_scan = node->create_publisher<sensor_msgs::msg::PointCloud2>(
         "/livox/scan", rclcpp::SensorDataQoS().keep_last(1));
 
+    const SE3 scan_T_aft_base_inv = lio->GetAftToBaseInv();
+    const zjloc::cloud_pub_m scan_filter_options = lio->GetCloudPubOptions();
+
     struct ScanPublishTask
     {
         zjloc::CloudPtr cloud;
+        SE3 pose;
         double time;
     };
 
@@ -244,17 +248,22 @@ int main(int argc, char **argv)
                 continue;
             }
 
+            zjloc::FilterOutputCloudInPlace(
+                *task.cloud, task.pose, scan_T_aft_base_inv, scan_filter_options);
+            zjloc::CloudPtr down = zjloc::DownsampleCloudHash64(
+                *task.cloud, scan_filter_options.space_down_sample);
+
             sensor_msgs::msg::PointCloud2 cloud_output;
-            pcl::toROSMsg(*task.cloud, cloud_output);
+            pcl::toROSMsg(*down, cloud_output);
             cloud_output.header.stamp = get_ros_time(task.time);
             cloud_output.header.frame_id = "odom";
             pub_scan->publish(cloud_output);
         } };
 
-    auto cloud_pub_func = std::function<bool(std::string & topic_name, zjloc::CloudPtr & cloud, double time)>(
-        [&](std::string &topic_name, zjloc::CloudPtr &cloud, double time)
+    auto async_scan_pub_func = std::function<bool(zjloc::CloudPtr && raw_cloud, const SE3 & pose, double time)>(
+        [&](zjloc::CloudPtr &&raw_cloud, const SE3 &pose, double time)
         {
-            if (topic_name != "laser" || pub_scan->get_subscription_count() == 0)
+            if (!raw_cloud || pub_scan->get_subscription_count() == 0)
             {
                 return true;
             }
@@ -265,7 +274,7 @@ int main(int argc, char **argv)
                 {
                     scan_publish_queue.pop_front();
                 }
-                scan_publish_queue.push_back({cloud, time});
+                scan_publish_queue.push_back({std::move(raw_cloud), pose, time});
             }
             scan_publish_queue_cv.notify_one();
             return true;
@@ -550,7 +559,8 @@ int main(int argc, char **argv)
 
     );
 
-    lio->setFunc(std::move(cloud_pub_func));
+    lio->SetHasScanSubscriber([&]() { return pub_scan->get_subscription_count() > 0; });
+    lio->SetAsyncScanPublisher(std::move(async_scan_pub_func));
     lio->setFunc(std::move(data_pub_func));
     if (scantext_enabled)
     {
@@ -559,6 +569,8 @@ int main(int argc, char **argv)
 
     auto convert = std::make_unique<zjloc::CloudConvert2>();
     convert->LoadFromYAML(config_file);
+    auto aux_convert = std::make_unique<zjloc::CloudConvert2>();
+    aux_convert->LoadFromYAML(config_file);
 
     std::cout << ANSI_COLOR_GREEN_BOLD << "init successful" << ANSI_COLOR_RESET << std::endl;
 
@@ -682,8 +694,8 @@ int main(int argc, char **argv)
         std::vector<double> t_out;
 
         zjloc::common::Timer::Evaluate([&]()
-                                       { convert->Process(msg, cloud_vec, t_out, true); },
-                                       "laser convert");
+                                       { aux_convert->Process(msg, cloud_vec, t_out, true); },
+                                       "aux laser convert");
 
         if (cloud_vec.empty() || t_out.empty())
         {
@@ -851,8 +863,12 @@ int main(int argc, char **argv)
             : std::static_pointer_cast<void>(node->create_subscription<sensor_msgs::msg::PointCloud2>(laser_topic, 100, standard_pcl_cbk, sensor_sub_options));
 
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr subAuxLaserCloud;
+    auto aux_sensor_callback_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions aux_sensor_sub_options;
+    aux_sensor_sub_options.callback_group = aux_sensor_callback_group;
     if (!aux_laser_topic.empty()) {
-        subAuxLaserCloud = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(aux_laser_topic, 100, aux_livox_pcl_cbk, sensor_sub_options);
+        subAuxLaserCloud = node->create_subscription<livox_ros_driver2::msg::CustomMsg>(
+            aux_laser_topic, 100, aux_livox_pcl_cbk, aux_sensor_sub_options);
     }
 
     // Do not let point-cloud processing monopolize the IMU callback executor.

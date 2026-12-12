@@ -29,15 +29,17 @@ inline Eigen::Matrix<double,1,6> PointPlaneJacobian(const Vec3d& q,const Vec3d& 
     Eigen::Matrix<double,1,6> J;J.head<3>()=n.transpose();J.tail<3>()=-n.transpose()*R*SO3::hat(q);return J;
 }
 inline LidarGeometryQuality EvaluateLidarGeometry(const std::vector<LidarCorrespondence>& points,
-                                                  const Mat3d& rotation,const Vec3d& position,double length) {
+                                                  const Mat3d& rotation,const Vec3d& position,double length,
+                                                  double huber_delta = kLidarHuberDelta) {
     LidarGeometryQuality result;result.reference_length=length;
-    if(points.empty() || !rotation.allFinite() || !position.allFinite() || !std::isfinite(length) || length<=0) return result;
+    if(points.empty() || !rotation.allFinite() || !position.allFinite() ||
+       !std::isfinite(length) || length<=0 || !std::isfinite(huber_delta) || huber_delta<=0) return result;
     for(const auto& c:points) {
         if(!c.end_imu.allFinite() || !c.anchor_world.allFinite() || !c.normal_world.allFinite() ||
            std::abs(c.normal_world.norm()-1)>1e-6 || !std::isfinite(c.weight) || c.weight<=0) return result;
         const double weighted_residual=c.weight*c.normal_world.dot(rotation*c.end_imu+position-c.anchor_world);
         // Huber delta on the ACTUAL weighted Ceres residual. Nonnegative IRLS approximation.
-        const double robust=std::abs(weighted_residual)<=kLidarHuberDelta ? 1. : kLidarHuberDelta/std::abs(weighted_residual);
+        const double robust=std::abs(weighted_residual)<=huber_delta ? 1. : huber_delta/std::abs(weighted_residual);
         const auto J=PointPlaneJacobian(c.end_imu,c.normal_world,rotation);
         result.information.noalias()+=c.weight*c.weight*robust*J.transpose()*J;
     }

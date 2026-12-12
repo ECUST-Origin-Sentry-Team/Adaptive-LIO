@@ -105,6 +105,7 @@ void PubHandler::Uninit()
   } else {
     /* */
   }
+  device_clock_sync_.Reset();
 }
 
 void PubHandler::RequestExit() { is_quit_.store(true); }
@@ -174,8 +175,8 @@ void PubHandler::OnLivoxLidarPointCloudCallback(
       ImuData imu_data;
       imu_data.lidar_type = static_cast<uint8_t>(LidarProtoType::kLivoxLidarType);
       imu_data.handle = handle;
-      imu_data.time_stamp =
-        GetEthPacketTimestamp(data->time_type, data->timestamp, sizeof(data->timestamp));
+      imu_data.time_stamp = self->GetEthPacketTimestamp(
+        handle, data->time_type, data->timestamp, sizeof(data->timestamp));
       ExtParameterDetailed imu_extrinsic = {
         {0, 0, 0},
         {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}
@@ -239,8 +240,8 @@ void PubHandler::OnLivoxLidarPointCloudCallback(
   packet.data_type = data->data_type;
   packet.point_num = data->dot_num;
   packet.point_interval = data->time_interval * 100 / data->dot_num;  // ns
-  packet.time_stamp =
-    GetEthPacketTimestamp(data->time_type, data->timestamp, sizeof(data->timestamp));
+  packet.time_stamp = self->GetEthPacketTimestamp(
+    handle, data->time_type, data->timestamp, sizeof(data->timestamp));
   uint32_t length = data->length - sizeof(LivoxLidarEthernetPacket) + 1;
   packet.raw_data.insert(packet.raw_data.end(), data->data, data->data + length);
   {
@@ -365,16 +366,23 @@ bool PubHandler::GetLidarId(LidarProtoType lidar_type, uint32_t handle, uint32_t
 }
 
 uint64_t PubHandler::GetEthPacketTimestamp(
-  uint8_t timestamp_type, uint8_t * time_stamp, uint8_t size)
+  uint32_t handle, uint8_t timestamp_type, uint8_t * time_stamp, uint8_t size)
 {
   LdsStamp time;
-  memcpy(time.stamp_bytes, time_stamp, size);
+  time.stamp = 0;
+  const uint8_t copy_size = std::min<uint8_t>(size, sizeof(time.stamp_bytes));
+  memcpy(time.stamp_bytes, time_stamp, copy_size);
 
   if (timestamp_type == kTimestampTypeGptpOrPtp || timestamp_type == kTimestampTypeGps) {
     return time.stamp;
   }
 
-  return std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  const uint64_t host_now_ns = static_cast<uint64_t>(
+    std::chrono::high_resolution_clock::now().time_since_epoch().count());
+  if (size < sizeof(time.stamp_bytes)) {
+    return host_now_ns;
+  }
+  return device_clock_sync_.MapTimestamp(handle, timestamp_type, time.stamp, host_now_ns);
 }
 
 /*******************************/
@@ -481,7 +489,13 @@ void LidarPubHandler::ProcessCartesianHighPoint(RawPacket & pkt)
   LivoxLidarCartesianHighRawPoint * raw = (LivoxLidarCartesianHighRawPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    if (pkt.extrinsic_enable) {
+    if (raw[i].x == 0 && raw[i].y == 0 && raw[i].z == 0) {
+      // Preserve Livox no-return sentinel at origin so extrinsic translation
+      // (e.g. aux LiDAR mounting offset) does not turn sky beams into phantom near-field points.
+      point.x = 0.0f;
+      point.y = 0.0f;
+      point.z = 0.0f;
+    } else if (pkt.extrinsic_enable) {
       point.x = raw[i].x / 1000.0;
       point.y = raw[i].y / 1000.0;
       point.z = raw[i].z / 1000.0;
@@ -510,7 +524,11 @@ void LidarPubHandler::ProcessCartesianLowPoint(RawPacket & pkt)
   LivoxLidarCartesianLowRawPoint * raw = (LivoxLidarCartesianLowRawPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    if (pkt.extrinsic_enable) {
+    if (raw[i].x == 0 && raw[i].y == 0 && raw[i].z == 0) {
+      point.x = 0.0f;
+      point.y = 0.0f;
+      point.z = 0.0f;
+    } else if (pkt.extrinsic_enable) {
       point.x = raw[i].x / 100.0;
       point.y = raw[i].y / 100.0;
       point.z = raw[i].z / 100.0;
@@ -539,23 +557,29 @@ void LidarPubHandler::ProcessSphericalPoint(RawPacket & pkt)
   LivoxLidarSpherPoint * raw = (LivoxLidarSpherPoint *)pkt.raw_data.data();
   PointXyzlt point = {};
   for (uint32_t i = 0; i < pkt.point_num; i++) {
-    double radius = raw[i].depth / 1000.0;
-    double theta = raw[i].theta / 100.0 / 180 * PI;
-    double phi = raw[i].phi / 100.0 / 180 * PI;
-    double src_x = radius * sin(theta) * cos(phi);
-    double src_y = radius * sin(theta) * sin(phi);
-    double src_z = radius * cos(theta);
-    if (pkt.extrinsic_enable) {
-      point.x = src_x;
-      point.y = src_y;
-      point.z = src_z;
+    if (raw[i].depth == 0) {
+      point.x = 0.0f;
+      point.y = 0.0f;
+      point.z = 0.0f;
     } else {
-      point.x = src_x * extrinsic_.rotation[0][0] + src_y * extrinsic_.rotation[0][1] +
-                src_z * extrinsic_.rotation[0][2] + (extrinsic_.trans[0] / 1000.0);
-      point.y = src_x * extrinsic_.rotation[1][0] + src_y * extrinsic_.rotation[1][1] +
-                src_z * extrinsic_.rotation[1][2] + (extrinsic_.trans[1] / 1000.0);
-      point.z = src_x * extrinsic_.rotation[2][0] + src_y * extrinsic_.rotation[2][1] +
-                src_z * extrinsic_.rotation[2][2] + (extrinsic_.trans[2] / 1000.0);
+      double radius = raw[i].depth / 1000.0;
+      double theta = raw[i].theta / 100.0 / 180 * PI;
+      double phi = raw[i].phi / 100.0 / 180 * PI;
+      double src_x = radius * sin(theta) * cos(phi);
+      double src_y = radius * sin(theta) * sin(phi);
+      double src_z = radius * cos(theta);
+      if (pkt.extrinsic_enable) {
+        point.x = src_x;
+        point.y = src_y;
+        point.z = src_z;
+      } else {
+        point.x = src_x * extrinsic_.rotation[0][0] + src_y * extrinsic_.rotation[0][1] +
+                  src_z * extrinsic_.rotation[0][2] + (extrinsic_.trans[0] / 1000.0);
+        point.y = src_x * extrinsic_.rotation[1][0] + src_y * extrinsic_.rotation[1][1] +
+                  src_z * extrinsic_.rotation[1][2] + (extrinsic_.trans[1] / 1000.0);
+        point.z = src_x * extrinsic_.rotation[2][0] + src_y * extrinsic_.rotation[2][1] +
+                  src_z * extrinsic_.rotation[2][2] + (extrinsic_.trans[2] / 1000.0);
+      }
     }
 
     point.intensity = raw[i].reflectivity;

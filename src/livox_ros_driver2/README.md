@@ -6,7 +6,7 @@ Livox ROS Driver 2 is the 2nd-generation driver package used to connect LiDAR pr
 
 本仓库为深圳北理莫斯科大学北极熊战队内部修改版，非原版 livox_ros_driver2 。
 
-相较于原版，修改了消息发布机制和 ```MID360_config.json``` 的 ip
+本分支的 Livox 启动文件统一读取 [`config/mixed_HAP_MID360_config.json`](config/mixed_HAP_MID360_config.json)，其中保存实车双 MID360 的 IP 和外参。
 
 ```ros2 launch msg_MID360_launch.py``` 时会同时发布 ```CustomMsg``` 和 ```PointCloud2``` 两种类型消息。
 
@@ -77,26 +77,19 @@ in which,
 
 * **[launch file]** : is the ROS2 launch file you want to use; the 'launch_ROS2' folder contains several launch samples for your reference.
 
-A rviz launch example for HAP LiDAR would be:
+To view the configured dual MID360 setup in RViz, run:
 
 ```shell
-ros2 launch livox_ros_driver2 rviz_HAP_launch.py
+ros2 launch livox_ros_driver2 rviz_mixed.py
 ```
 
 ## 3. Launch file and livox_ros_driver2 internal parameter configuration instructions
 
 ### 3.1 Launch file configuration instructions
 
-Launch files of ROS are in the "ws_livox/src/livox_ros_driver2/launch_ROS1" directory and launch files of ROS2 are in the "ws_livox/src/livox_ros_driver2/launch_ROS2" directory. Different launch files have different configuration parameter values and are used in different scenarios:
-
-| launch file name          | Description                                                  |
-| ------------------------- | ------------------------------------------------------------ |
-| rviz_HAP.launch   | Connect to HAP LiDAR device<br>Publish pointcloud2 format  data<br>Autoload rviz |
-| msg_HAP.launch     | Connect to HAP LiDAR device<br>Publish livox customized pointcloud data|
-| rviz_MID360.launch        | Connect to MID360 LiDAR device<br>Publish pointcloud2 format data <br>Autoload rviz|
-| msg_MID360.launch          | Connect to MID360 LiDAR device<br>Publish livox customized pointcloud data |
-| rviz_mixed.launch    | Connect to HAP and MID360 LiDAR device<br>Publish pointcloud2 format data <br>Autoload rviz|
-| msg_mixed.launch      | Connect to HAP and MID360 LiDAR device<br>Publish livox customized pointcloud data |
+The ROS 2 launch files are under `launch/` and all load the same device configuration.
+Use `msg_MID360_launch.py` for Adaptive-LIO input or `rviz_mixed.py` to view the point clouds.
+The launch files with `HAP` in the name remain available and also load the configured MID360 devices.
 
 ### 3.2 Livox ros driver 2 internal main parameter configuration instructions
 
@@ -159,9 +152,9 @@ All internal parameters of Livox_ros_driver2 are in the launch file. Below are d
 
 ## 4. LiDAR config
 
-LiDAR Configurations (such as ip, port, data type... etc.) can be set via a json-style config file. Config files for single HAP, Mid360 and mixed-LiDARs are in the "config" folder. The parameter naming *'user_config_path'* in launch files indicates such json file path.
+Edit [`config/mixed_HAP_MID360_config.json`](config/mixed_HAP_MID360_config.json) to set the device IPs, network ports, and extrinsics. All launch files pass its path as `user_config_path`. The examples below describe other device and network layouts.
 
-1. Follow is a configuration example for HAP LiDAR (located in config/HAP_config.json):
+1. The following example illustrates the HAP configuration format:
 
     ```json
     {

@@ -19,7 +19,7 @@
       "point_data_port": 56301,
       "imu_data_ip" : "192.168.1.50",
       "imu_data_port": 56401,
-      "log_data_ip" : "",
+      "log_data_ip" : "192.168.1.50",
       "log_data_port": 56501
     }
   },
@@ -30,23 +30,23 @@
       "pattern_mode" : 0,
       "main_lidar_imu" : 0,
       "extrinsic_parameter": {
-        "roll": -45,
+        "roll": 45.0,
         "pitch": 0.0,
-        "yaw": 0.0,
-        "x": 0,
-        "y": 527,
+        "yaw": 40.11,
+        "x": 92,
+        "y": -333,
         "z": 0
       }
     },
     {
-      "ip" : "192.168.1.163",
+      "ip" : "192.168.1.173",
       "pcl_data_type" : 1,
       "pattern_mode" : 0,
       "main_lidar_imu" : 1,
       "extrinsic_parameter" : {
-        "roll": 45.0,
+        "roll": -45.0,
         "pitch": 0.0,
-        "yaw": 0.0,
+        "yaw": 2.19,
         "x": 0,
         "y": 0,
         "z": 0
